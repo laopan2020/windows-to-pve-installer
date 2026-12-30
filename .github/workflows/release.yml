@@ -37,16 +37,18 @@ jobs:
           $env:GOOS = "windows"
           $env:GOARCH = "amd64"
           $env:CGO_ENABLED = "0"
-          go build -trimpath -ldflags "-H windowsgui -s -w -X main.version=$version" -o ../pve-installer.exe .
+          go build -trimpath -ldflags "-H windowsgui -s -w -X main.version=$version" -o ../pve-installer-$version-windows-amd64.exe .
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: SHA256
         shell: pwsh
         working-directory: .
         run: |
-          $hash = (Get-FileHash pve-installer.exe -Algorithm SHA256).Hash.ToLower()
-          "$hash  pve-installer.exe" | Out-File -Encoding ascii pve-installer.exe.sha256
-          Get-Content pve-installer.exe.sha256
+          $tag = "${{ github.ref_name }}"
+          $exe = "pve-installer-$tag-windows-amd64.exe"
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  $exe" | Out-File -Encoding ascii "$exe.sha256"
+          Get-Content "$exe.sha256"
 
       - name: Publish Release
         shell: pwsh
@@ -62,7 +64,7 @@ jobs:
           "@
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag pve-installer.exe pve-installer.exe.sha256 --clobber
+            gh release upload $tag "pve-installer-$tag-windows-amd64.exe" "pve-installer-$tag-windows-amd64.exe.sha256" --clobber
           } else {
-            gh release create $tag pve-installer.exe pve-installer.exe.sha256 --title $tag --notes $notes
+            gh release create $tag "pve-installer-$tag-windows-amd64.exe" "pve-installer-$tag-windows-amd64.exe.sha256" --title $tag --notes $notes
           }
