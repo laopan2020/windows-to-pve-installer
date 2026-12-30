@@ -62,6 +62,68 @@ var (
 	comdlg32 = syscall.NewLazyDLL("comdlg32.dll")
 )
 
+// setWindowIcon 给窗口设置大小图标。Gio 建窗口类时只找资源 ID
+// 32512/1 的图标，而 rsrc 嵌入的图标组 ID 是 2，两边对不上，窗口类
+// 图标为空，任务栏缩略图标题旁和 Alt-Tab 就显示默认图标。这里拿到
+// HWND 后从 exe 资源加载图标，用 WM_SETICON 设置大小图标。
+//
+// 注意：这里运行在 Gio 事件协程里，窗口消息由主线程处理。绝不能用
+// SendMessageW 同步等主线程处理——主线程可能正等事件协程回帧，互相
+// 等待会让窗口打开即卡死。改用 PostMessageW 异步投递，且同一 HWND
+// 只设置一次；也不再改窗口类（SetClassLongPtrW），WM_SETICON 已足够
+// 覆盖任务栏缩略图、Alt-Tab 和标题栏图标。
+var (
+	iconMu   sync.Mutex
+	iconHWND uintptr
+)
+
+func setWindowIcon(hwnd uintptr) {
+	if hwnd == 0 {
+		return
+	}
+	iconMu.Lock()
+	if iconHWND == hwnd {
+		iconMu.Unlock()
+		return
+	}
+	iconHWND = hwnd
+	iconMu.Unlock()
+
+	go func() {
+		user32 := syscall.NewLazyDLL("user32.dll")
+		hInst, _, _ := kernel32.NewProc("GetModuleHandleW").Call(0)
+		loadImage := user32.NewProc("LoadImageW")
+		getMetric := user32.NewProc("GetSystemMetrics")
+		load := func(size uintptr) uintptr {
+			// 图标组 ID：rsrc 生成为 2，兜底再试 1。
+			for _, id := range []uintptr{2, 1} {
+				h, _, _ := loadImage.Call(hInst, id, 1 /*IMAGE_ICON*/, size, size, 0x8000 /*LR_SHARED*/)
+				if h != 0 {
+					return h
+				}
+			}
+			return 0
+		}
+		smSize, _, _ := getMetric.Call(49)  // SM_CXSMICON
+		bigSize, _, _ := getMetric.Call(11) // SM_CXICON
+		if smSize == 0 {
+			smSize = 16
+		}
+		if bigSize == 0 {
+			bigSize = 32
+		}
+		small, big := load(smSize), load(bigSize)
+		post := user32.NewProc("PostMessageW")
+		const wmSetIcon = 0x0080
+		if small != 0 {
+			post.Call(hwnd, wmSetIcon, 0 /*ICON_SMALL*/, small)
+		}
+		if big != 0 {
+			post.Call(hwnd, wmSetIcon, 1 /*ICON_BIG*/, big)
+		}
+	}()
+}
+
 func f32Pt(x, y int) f32.Point { return f32.Pt(float32(x), float32(y)) }
 
 func u16(s string) *uint16 { p, _ := syscall.UTF16PtrFromString(s); return p }
@@ -1036,6 +1098,8 @@ func main() {
 		var ops op.Ops
 		for {
 			switch e := win.Event().(type) {
+			case app.Win32ViewEvent:
+				setWindowIcon(e.HWND)
 			case app.DestroyEvent:
 				os.Exit(0)
 			case app.ConfigEvent:
@@ -1499,12 +1563,10 @@ func (u *ui) titleBar(gtx layout.Context) layout.Dimensions {
 		layout.Rigid(centerV(60, func(gtx layout.Context) layout.Dimensions {
 			return layout.Inset{Left: 14}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 				sz := gtx.Dp(40)
-				return box(gtx, colCard, color.NRGBA{}, func(gtx layout.Context) layout.Dimensions {
-					gtx.Constraints.Min = image.Pt(sz, sz)
-					gtx.Constraints.Max = image.Pt(sz, sz)
-					img := widget.Image{Src: u.iconOp, Fit: widget.Contain}
-					return layout.Inset{Top: 2, Bottom: 2, Left: 2, Right: 2}.Layout(gtx, img.Layout)
-				})
+				gtx.Constraints.Min = image.Pt(sz, sz)
+				gtx.Constraints.Max = image.Pt(sz, sz)
+				img := widget.Image{Src: u.iconOp, Fit: widget.Contain}
+				return img.Layout(gtx)
 			})
 		})),
 		layout.Rigid(layout.Spacer{Width: 10}.Layout),
