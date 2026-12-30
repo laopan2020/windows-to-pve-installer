@@ -2,7 +2,7 @@
 
 Windows 一键重装 Proxmox VE：双击 exe，填好选项，重启自动安装官方 PVE ISO。直接装 PVE 镜像，不是先装 Debian 再装 PVE 软件包。
 
-![界面截图](screenshot.png)
+<img src="screenshot.png" width="360" alt="界面截图">
 
 ## 用法
 
