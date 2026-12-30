@@ -5,11 +5,12 @@
 package main
 
 import (
-	"archive/zip"
+	"archive/tar"
 	"bytes"
 	"crypto/sha256"
 	_ "embed"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -21,21 +22,131 @@ import (
 	"syscall"
 	"time"
 	"unsafe"
+
+	"github.com/klauspost/compress/zstd"
 )
 
-//go:embed grubx64.efi
-var grubEFI []byte
+// 内嵌资源 zstd 压缩存放（减小 exe 体积），运行时解压。
+
+//go:embed grubx64.efi.zst
+var grubEFIZst []byte
 
 // BIOS 版 GRUB：lnxboot.img + 小 core（41KB，bootmgr 加载上限 64KB），
 // 内嵌配置自动搜索 /pve-install/grub.cfg，动态模块从 grub/i386-pc 加载。
 //
-//go:embed g2ldr
-var g2ldr []byte
+//go:embed g2ldr.zst
+var g2ldrZst []byte
 
-//go:embed grub-bios-mods.zip
-var grubBiosMods []byte
+//go:embed grub-bios-mods.tar.zst
+var grubBiosModsTarZst []byte
+
+func zstdDecompress(data []byte) []byte {
+	dec, err := zstd.NewReader(bytes.NewReader(data))
+	if err != nil {
+		fatal("解压内嵌资源失败: %v", err)
+	}
+	defer dec.Close()
+	out, err := io.ReadAll(dec)
+	if err != nil {
+		fatal("解压内嵌资源失败: %v", err)
+	}
+	return out
+}
 
 const workDir = `C:\pve-install`
+
+// version 由编译时 ldflags -X main.version=v1.1.0 注入，本地编译默认 dev。
+var version = "dev"
+
+const projectURL = "https://github.com/laopan2020/windows-to-pve-installer"
+const latestReleaseAPI = "https://api.github.com/repos/laopan2020/windows-to-pve-installer/releases/latest"
+
+// displayVersion 返回界面显示的版本号（带 v 前缀，dev 除外）。
+func displayVersion() string {
+	v := strings.TrimSpace(version)
+	if v == "" {
+		return "dev"
+	}
+	if v != "dev" && !strings.HasPrefix(v, "v") {
+		return "v" + v
+	}
+	return v
+}
+
+// parseVersion 解析 v1.2.3 / 1.2.3-4 为数字段，无法解析返回 nil。
+func parseVersion(v string) []int {
+	v = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(v), "v"))
+	if i := strings.IndexAny(v, "-+"); i >= 0 {
+		v = v[:i]
+	}
+	if v == "" {
+		return nil
+	}
+	parts := strings.Split(v, ".")
+	out := make([]int, len(parts))
+	for i, p := range parts {
+		var n int
+		if _, err := fmt.Sscanf(p, "%d", &n); err != nil || fmt.Sprint(n) != p {
+			return nil
+		}
+		out[i] = n
+	}
+	return out
+}
+
+// isNewerVersion 判断 latest 是否比 current 新；任一无法解析（如 dev）返回 false。
+func isNewerVersion(latest, current string) bool {
+	a, b := parseVersion(latest), parseVersion(current)
+	if a == nil || b == nil {
+		return false
+	}
+	for i := 0; i < len(a) || i < len(b); i++ {
+		var x, y int
+		if i < len(a) {
+			x = a[i]
+		}
+		if i < len(b) {
+			y = b[i]
+		}
+		if x != y {
+			return x > y
+		}
+	}
+	return false
+}
+
+// checkLatestVersion 查 GitHub Releases 最新版，返回 tag 和下载页 URL。
+func checkLatestVersion() (tag, url string, err error) {
+	client := &http.Client{Timeout: 8 * time.Second}
+	req, err := http.NewRequest(http.MethodGet, latestReleaseAPI, nil)
+	if err != nil {
+		return "", "", err
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("User-Agent", "windows-to-pve-installer/"+displayVersion())
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return "", "", fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	var rel struct {
+		TagName string `json:"tag_name"`
+		HTMLURL string `json:"html_url"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&rel); err != nil {
+		return "", "", err
+	}
+	if rel.TagName == "" {
+		return "", "", fmt.Errorf("响应无 tag_name")
+	}
+	if rel.HTMLURL == "" {
+		rel.HTMLURL = projectURL + "/releases/latest"
+	}
+	return rel.TagName, rel.HTMLURL, nil
+}
 
 // 可选版本（2026-12-30 核实 download.proxmox.com/iso/ 目录实际存在的 ISO）
 var pveVersions = []string{"9.3-1", "9.2-1", "9.1-1", "8.4-1"} // 均 >=8.2，官方自动安装门槛
@@ -162,28 +273,30 @@ func verifyBootEntry(mgr, id string) {
 // g2ldr 放 C:\，动态模块放 C:\pve-install\grub\i386-pc\，
 // bcdedit bootsector 条目 + bootsequence 一次性引导。
 func installBIOSBoot() {
-	if err := os.WriteFile(`C:\g2ldr`, g2ldr, 0644); err != nil {
+	if err := os.WriteFile(`C:\g2ldr`, zstdDecompress(g2ldrZst), 0644); err != nil {
 		fatal("写 C:\\g2ldr 失败: %v", err)
 	}
 	modDir := filepath.Join(workDir, "grub", "i386-pc")
 	if err := os.MkdirAll(modDir, 0755); err != nil {
 		fatal("创建模块目录失败: %v", err)
 	}
-	zr, err := zip.NewReader(bytes.NewReader(grubBiosMods), int64(len(grubBiosMods)))
-	if err != nil {
-		fatal("打开内嵌 GRUB 模块包失败: %v", err)
-	}
-	for _, f := range zr.File {
-		rc, err := f.Open()
+	tr := tar.NewReader(bytes.NewReader(zstdDecompress(grubBiosModsTarZst)))
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
 		if err != nil {
 			fatal("解压 GRUB 模块失败: %v", err)
 		}
-		data, err := io.ReadAll(rc)
-		rc.Close()
+		if hdr.Typeflag != tar.TypeReg {
+			continue
+		}
+		data, err := io.ReadAll(tr)
 		if err != nil {
 			fatal("解压 GRUB 模块失败: %v", err)
 		}
-		if err := os.WriteFile(filepath.Join(modDir, filepath.Base(f.Name)), data, 0644); err != nil {
+		if err := os.WriteFile(filepath.Join(modDir, filepath.Base(hdr.Name)), data, 0644); err != nil {
 			fatal("写 GRUB 模块失败: %v", err)
 		}
 	}
@@ -268,25 +381,225 @@ func sha256File(path string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
+const officialSHA256SUMS = "https://download.proxmox.com/iso/SHA256SUMS"
+
+// parseSHA256SUMS 从官方 SHA256SUMS 内容里取指定 ISO 的哈希。
+func parseSHA256SUMS(content, isoName string) string {
+	for _, line := range strings.Split(content, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && strings.TrimPrefix(fields[1], "*") == isoName && len(fields[0]) == 64 {
+			return strings.ToLower(fields[0])
+		}
+	}
+	return ""
+}
+
+// officialISOChecksum 拉官方 SHA256SUMS 取指定 ISO 的预期哈希。
+func officialISOChecksum(isoName string) (string, error) {
+	client := &http.Client{Timeout: 30 * time.Second}
+	resp, err := client.Get(officialSHA256SUMS)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return "", fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return "", err
+	}
+	sum := parseSHA256SUMS(string(body), isoName)
+	if sum == "" {
+		return "", fmt.Errorf("官方 SHA256SUMS 里没有 %s", isoName)
+	}
+	return sum, nil
+}
+
+// verifyDownloadedISO 校验下载的 ISO 与官方 SHA256 是否一致。
+// 返回 (checked, ok)：checked=false 表示没法校验（自定义链接/拉不到
+// 官方校验文件），已打日志说明，调用方按通过处理。
+func verifyDownloadedISO(path, isoName string, custom bool) (checked, ok bool) {
+	if custom {
+		logf("自定义下载链接无官方校验，跳过 SHA256 校验")
+		return false, true
+	}
+	expected, err := officialISOChecksum(isoName)
+	if err != nil {
+		logf("[警告] 获取官方 SHA256SUMS 失败（%v），跳过校验", err)
+		return false, true
+	}
+	actual, err := sha256File(path)
+	if err != nil {
+		logf("[警告] 计算 ISO SHA256 失败（%v），跳过校验", err)
+		return false, true
+	}
+	if strings.EqualFold(actual, expected) {
+		logf("ISO SHA256 校验通过（官方）: %s", actual)
+		return true, true
+	}
+	logf("[错误] ISO SHA256 校验不符！官方 %s，实际 %s", expected, actual)
+	return true, false
+}
+
+// verifyLocalISO 本地 ISO 可选校验：文件名能识别为官方 ISO 时比对
+// 官方哈希，不符只警告（可能是修改版），不拦截。
+func verifyLocalISO(path string) {
+	name := filepath.Base(path)
+	if versionFromName(name) == "" {
+		logf("本地 ISO 文件名无法识别版本，跳过官方 SHA256 校验")
+		return
+	}
+	expected, err := officialISOChecksum(name)
+	if err != nil {
+		logf("[警告] 获取官方 SHA256SUMS 失败（%v），跳过本地 ISO 校验", err)
+		return
+	}
+	actual, err := sha256File(path)
+	if err != nil {
+		logf("[警告] 计算本地 ISO SHA256 失败（%v），跳过校验", err)
+		return
+	}
+	if strings.EqualFold(actual, expected) {
+		logf("本地 ISO SHA256 校验通过（官方原版）: %s", actual)
+	} else {
+		logf("[警告] 本地 ISO 与官方 SHA256 不符（官方 %s，实际 %s），可能是修改版或文件损坏，第三方修改镜像可能不兼容", expected, actual)
+	}
+}
+
+// downloadISOVerified 依次从各下载源下载 ISO 并校验官方 SHA256，
+// 校验不符删掉换下一个源重下。全部失败返回 error。
+func downloadISOVerified(urls []string, dst, isoName string, custom bool) error {
+	var lastErr error
+	for _, u := range urls {
+		logf("下载 ISO: %s", u)
+		if err := download(u, dst); err != nil {
+			logf("失败: %v", err)
+			lastErr = err
+			continue
+		}
+		if _, ok := verifyDownloadedISO(dst, isoName, custom); !ok {
+			os.Remove(dst)
+			logf("校验不符，删除并换源重下")
+			lastErr = fmt.Errorf("SHA256 校验不符")
+			continue
+		}
+		return nil
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("没有可用下载源")
+	}
+	return lastErr
+}
+
+// ensureDownloadedISO 确保 dst 有可用 ISO：已有缓存先校验，不符删掉
+// 重下；没有则下载校验。custom 为自定义链接时跳过官方校验。
+func ensureDownloadedISO(urls []string, dst, isoName string, custom bool) error {
+	if _, err := os.Stat(dst); err == nil {
+		logf("ISO 已存在，校验后使用: %s", dst)
+		if _, ok := verifyDownloadedISO(dst, isoName, custom); ok {
+			return nil
+		}
+		os.Remove(dst)
+		logf("缓存 ISO 校验不符，已删除，重新下载")
+	}
+	return downloadISOVerified(urls, dst, isoName, custom)
+}
+
 type config struct {
-	password     string
-	fqdn         string
-	static       bool
-	cidr         string
-	gateway      string
-	dns          string
-	disk         string // sda / nvme0n1 等手动盘名，空=不用 disk-list
-	diskSerial   string // 选中的物理磁盘序列号，空=自动匹配
-	diskInferred string // 选中盘是该总线唯一一块时推断的 Linux 盘名（nvme0n1/sda），优先于序列号 filter
-	diskDesc     string // 选中磁盘的描述（型号/容量），确认时打印
-	diskModel    string // 选中盘型号（写入 pve-target.conf 备查）
-	diskBus      string // 选中盘总线类型（同上）
-	diskSize     uint64 // 选中盘容量字节（同上，定位时校验防清错盘）
-	nicMAC       string // 选中网卡 MAC（小写无分隔符），空=自动第一块有线网卡
-	nicDesc      string // 选中网卡的描述，确认时打印
+	password       string
+	fqdn           string
+	static         bool
+	cidr           string
+	gateway        string
+	dns            string
+	disk           string // sda / nvme0n1 等手动盘名，空=不用 disk-list
+	diskSerial     string // 选中的物理磁盘序列号，空=自动匹配
+	diskInferred   string // 选中盘是该总线唯一一块时推断的 Linux 盘名（nvme0n1/sda），优先于序列号 filter
+	diskDesc       string // 选中磁盘的描述（型号/容量），确认时打印
+	diskModel      string // 选中盘型号（写入 pve-target.conf 备查）
+	diskBus        string // 选中盘总线类型（同上）
+	diskSize       uint64 // 选中盘容量字节（同上，定位时校验防清错盘）
+	nicMAC         string // 选中网卡 MAC（小写无分隔符），空=自动第一块有线网卡
+	nicDesc        string // 选中网卡的描述，确认时打印
+	customAnswer   string // 用户自定义 answer.toml 全文，非空时优先于自动生成
+	fetchMode      string // answer 获取方式：iso（默认）/ http / partition
+	answerURL      string // http 模式写入 ISO 的 URL，空=DHCP option 250 / DNS TXT
+	certFP         string // http 模式 HTTPS 证书 SHA256 指纹，可空
+	partitionLabel string // partition 模式分区卷标，空=proxmox-ais
+}
+
+// fetchModeOrDefault 返回规范化获取方式，未知/空按 iso。
+func (c *config) fetchModeOrDefault() string {
+	switch strings.ToLower(strings.TrimSpace(c.fetchMode)) {
+	case "http", "partition":
+		return strings.ToLower(strings.TrimSpace(c.fetchMode))
+	default:
+		return "iso"
+	}
+}
+
+func (c *config) partitionLabelOrDefault() string {
+	if v := strings.TrimSpace(c.partitionLabel); v != "" {
+		return v
+	}
+	return "proxmox-ais"
+}
+
+// autoInstallerModeTOML 生成官方 prepare-iso 写入 ISO 根目录的
+// auto-installer-mode.toml。字段与官方 proxmox-auto-installer
+// AutoInstSettings 序列化一致（2026-12-31 核对官方源码/文档）：
+// mode / partition_label / [http] url、cert_fingerprint（下划线）。
+// http 的 url、cert_fingerprint 为空时官方省略该键，安装器改从
+// DHCP option 250/251 或 DNS TXT 记录获取。
+func (c *config) autoInstallerModeTOML() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "mode = %q\n", c.fetchModeOrDefault())
+	fmt.Fprintf(&b, "partition_label = %q\n", c.partitionLabelOrDefault())
+	b.WriteString("\n[http]\n")
+	if c.fetchModeOrDefault() == "http" {
+		if v := strings.TrimSpace(c.answerURL); v != "" {
+			fmt.Fprintf(&b, "url = %q\n", v)
+		}
+		if v := strings.TrimSpace(c.certFP); v != "" {
+			fmt.Fprintf(&b, "cert_fingerprint = %q\n", v)
+		}
+	}
+	return b.String()
+}
+
+// isoInjectFiles 按获取方式返回要注入 ISO 根目录的文件：
+// iso 模式注入 answer.toml + mode；http/partition 只注入 mode，
+// answer 分别由服务端/独立分区提供（与官方 prepare-iso 一致）。
+func (c *config) isoInjectFiles() map[string][]byte {
+	files := map[string][]byte{
+		"AUTO_INS.TOM;1": []byte(c.autoInstallerModeTOML()),
+	}
+	if c.fetchModeOrDefault() == "iso" {
+		files["ANSWER.TOML;1"] = []byte(c.answerTOML())
+	}
+	return files
+}
+
+// fetchDesc 获取方式的人读描述，确认弹窗/日志用。
+func (c *config) fetchDesc() string {
+	switch c.fetchModeOrDefault() {
+	case "http":
+		if v := strings.TrimSpace(c.answerURL); v != "" {
+			return "HTTP 网络获取（" + v + "）"
+		}
+		return "HTTP 网络获取（URL 由 DHCP option 250 / DNS TXT 提供）"
+	case "partition":
+		return "独立分区（卷标 " + c.partitionLabelOrDefault() + " 根目录 answer.toml）"
+	default:
+		return "ISO 内嵌 answer.toml"
+	}
 }
 
 func (c *config) answerTOML() string {
+	if strings.TrimSpace(c.customAnswer) != "" {
+		return c.customAnswer
+	}
 	var b strings.Builder
 	b.WriteString("[global]\n")
 	b.WriteString("keyboard = \"en-us\"\n")
@@ -506,6 +819,7 @@ type isoChoice struct {
 	urls      []string
 	version   string
 	isoName   string
+	custom    bool // 自定义下载链接，无官方 SHA256 校验
 }
 
 // runInstall 制作安装环境：复制/下载 ISO -> 注入 answer.toml -> 小 initrd
@@ -516,6 +830,7 @@ func runInstall(cfg *config, uefi bool, iso isoChoice) {
 	}
 	isoPath := filepath.Join(workDir, iso.isoName)
 	if iso.localPath != "" {
+		verifyLocalISO(iso.localPath)
 		if abs, _ := filepath.Abs(iso.localPath); !strings.EqualFold(abs, isoPath) {
 			logf("复制本地 ISO 到 %s", isoPath)
 			src, err := os.Open(iso.localPath)
@@ -534,22 +849,8 @@ func runInstall(cfg *config, uefi bool, iso isoChoice) {
 				fatal("复制本地 ISO 失败: %v", err)
 			}
 		}
-	} else if _, err := os.Stat(isoPath); err != nil {
-		ok := false
-		for _, u := range iso.urls {
-			logf("下载 ISO: %s", u)
-			if err := download(u, isoPath); err == nil {
-				ok = true
-				break
-			} else {
-				logf("失败: %v", err)
-			}
-		}
-		if !ok {
-			fatal("ISO 下载失败，请检查网络，或手动把 %s 放到 %s", iso.isoName, workDir)
-		}
-	} else {
-		logf("ISO 已存在，跳过下载")
+	} else if err := ensureDownloadedISO(iso.urls, isoPath, iso.isoName, iso.custom); err != nil {
+		fatal("ISO 下载失败（%v），请检查网络，或手动把 %s 放到 %s", err, iso.isoName, workDir)
 	}
 	// 下载/复制后复核版本（防自定义链接下到低版本）
 	if v := versionFromName(iso.isoName); v != "" {
@@ -563,8 +864,9 @@ func runInstall(cfg *config, uefi bool, iso isoChoice) {
 	if ram := totalRAMGB(); ram > 0 && ram < 4 {
 		logf("[警告] 物理内存仅 %.1fGB：安装时 ISO 要复制进内存，建议至少 4GB", ram)
 	}
+	logf("answer 获取方式: %s", cfg.fetchDesc())
 	logf("准备安装文件...")
-	if err := prepareISO(isoPath, workDir, cfg.answerTOML(), cfg.targetDiskConf()); err != nil {
+	if err := prepareISO(isoPath, workDir, cfg, cfg.targetDiskConf()); err != nil {
 		fatal("准备 ISO 失败: %v", err)
 	}
 	// 小 initrd：脚本替换 initrd 内 /init，扫分区找 proxmox.iso 复制进
@@ -617,7 +919,7 @@ func installUEFIBoot() {
 	if err := os.MkdirAll(efiDir, 0755); err != nil {
 		fatal("创建 EFI 目录失败: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(efiDir, "grubx64.efi"), grubEFI, 0644); err != nil {
+	if err := os.WriteFile(filepath.Join(efiDir, "grubx64.efi"), zstdDecompress(grubEFIZst), 0644); err != nil {
 		fatal("写 GRUB EFI 失败: %v", err)
 	}
 
@@ -674,4 +976,58 @@ func mountESP() string {
 		}
 	}
 	return ""
+}
+
+// exportAutoISO 按当前配置导出自动安装 ISO：注入 answer.toml +
+// auto-installer-mode.toml 到 ISO 副本，保存到用户选的位置。
+// 官方 ISO 的 grub.cfg 检测到 auto-installer-mode.toml 后会把
+// Automated 菜单项设为默认（10 秒超时），刻 U 盘即可自动安装。
+// 不改引导、不重启。失败以 fatal panic 抛出，GUI 捕获显示。
+func exportAutoISO(cfg *config, iso isoChoice, dst string) {
+	src := iso.localPath
+	if src != "" {
+		verifyLocalISO(src)
+	} else {
+		// 在线 ISO：优先用 C:\pve-install 里已下载的缓存，否则下到临时目录；
+		// 缓存和新下载都校验官方 SHA256，不符换源重下。
+		cached := filepath.Join(workDir, iso.isoName)
+		if _, err := os.Stat(cached); err == nil {
+			src = cached
+		} else {
+			src = filepath.Join(os.TempDir(), iso.isoName)
+		}
+		if err := ensureDownloadedISO(iso.urls, src, iso.isoName, iso.custom); err != nil {
+			fatal("ISO 下载失败（%v），请检查网络", err)
+		}
+	}
+	if absSrc, _ := filepath.Abs(src); true {
+		if absDst, _ := filepath.Abs(dst); strings.EqualFold(absSrc, absDst) {
+			fatal("导出位置不能与源 ISO 相同，请换个文件名")
+		}
+	}
+	if v := versionFromName(filepath.Base(src)); v != "" {
+		if known, ok := checkVersion(v); known && !ok {
+			fatal("PVE %s 低于 8.2，不支持官方自动安装，已拦截", v)
+		}
+	}
+	if _, err := validatePVEISO(src); err != nil {
+		fatal("ISO 校验失败: %v", err)
+	}
+	logf("导出自动安装 ISO 到 %s（复制约 1.8GB，请稍候）...", dst)
+	if err := injectFiles(src, dst, cfg.isoInjectFiles()); err != nil {
+		fatal("导出 ISO 失败: %v", err)
+	}
+	if sum, err := sha256File(dst); err == nil {
+		logf("导出完成 SHA256: %s", sum)
+	}
+	logf("已导出: %s", dst)
+	logf("answer 获取方式: %s", cfg.fetchDesc())
+	switch cfg.fetchModeOrDefault() {
+	case "http":
+		logf("刻录到 U 盘后从 U 盘启动，10 秒后自动进入无人值守安装，安装器会向 answer 服务端发送 POST 请求获取配置（不跟随重定向，URL 须指向最终地址）。")
+	case "partition":
+		logf("刻录到 U 盘后从 U 盘启动，10 秒后自动进入无人值守安装；请先把 answer.toml 放到卷标为 %s 的分区根目录。", cfg.partitionLabelOrDefault())
+	default:
+		logf("刻录到 U 盘（dd/Rufus DD 模式）后从 U 盘启动，10 秒后自动进入无人值守安装，会清空 answer.toml 里选定的目标硬盘。")
+	}
 }

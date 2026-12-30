@@ -16,7 +16,7 @@ func TestPrepareISO(t *testing.T) {
 	}
 	dir := t.TempDir()
 	cfg := &config{password: "testpassword123", fqdn: "pve.local"}
-	if err := prepareISO(iso, dir, cfg.answerTOML(), cfg.targetDiskConf()); err != nil {
+	if err := prepareISO(iso, dir, cfg, cfg.targetDiskConf()); err != nil {
 		t.Fatal(err)
 	}
 	for _, name := range []string{"linux26", "initrd.img", "initrd-merged.img"} {

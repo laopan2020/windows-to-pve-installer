@@ -121,9 +121,10 @@ func extract(f *os.File, e *dirEntry, dst string) error {
 	return err
 }
 
-// prepareISO 提取内核/initrd，并生成带 answer.toml 的 proxmox.iso。
+// prepareISO 提取内核/initrd，并生成带 auto-installer-mode.toml
+// （iso 模式还带 answer.toml）的 proxmox.iso。
 // targetConf 是目标盘定位信息（/pve-target.conf 内容），写进小 initrd。
-func prepareISO(isoPath, workDir, answer, targetConf string) error {
+func prepareISO(isoPath, workDir string, cfg *config, targetConf string) error {
 	f, err := os.Open(isoPath)
 	if err != nil {
 		return err
@@ -148,16 +149,12 @@ func prepareISO(isoPath, workDir, answer, targetConf string) error {
 		logf("已提取 %s", item.iso)
 	}
 
-	// 复制 ISO 并注入 answer.toml + auto-installer-mode.toml（官方 prepare-iso 同款）
+	// 复制 ISO 并按获取方式注入文件（官方 prepare-iso 同款）
 	dst := filepath.Join(workDir, "proxmox.iso")
-	mode := "mode = \"iso\"\npartition_label = \"proxmox-ais\"\n\n[http]\n"
-	if err := injectFiles(isoPath, dst, map[string][]byte{
-		"ANSWER.TOML;1":  []byte(answer),
-		"AUTO_INS.TOM;1": []byte(mode),
-	}); err != nil {
+	if err := injectFiles(isoPath, dst, cfg.isoInjectFiles()); err != nil {
 		return err
 	}
-	logf("已生成带 answer.toml 的 proxmox.iso（留在硬盘，重启后由小 initrd 扫描加载）")
+	logf("已生成 proxmox.iso（%s，留在硬盘，重启后由小 initrd 扫描加载）", cfg.fetchDesc())
 
 	// 小 initrd：原 initrd + /pve-init 脚本，约 55MB。旧合并 initrd
 	// 约 1.9GB 在 UEFI 连续内存分配失败（8GB 虚拟机实测），已删除。

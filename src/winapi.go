@@ -18,6 +18,8 @@ var (
 	procCloseHandle     = kernel32.NewProc("CloseHandle")
 	iphlpapi            = syscall.NewLazyDLL("iphlpapi.dll")
 	procGetAdaptersAddr = iphlpapi.NewProc("GetAdaptersAddresses")
+	shell32             = syscall.NewLazyDLL("shell32.dll")
+	procShellExecuteW   = shell32.NewProc("ShellExecuteW")
 )
 
 const (
@@ -224,4 +226,18 @@ func totalRAMGB() float64 {
 	}
 	total := *(*uint64)(unsafe.Pointer(&st[8])) // ullTotalPhys
 	return float64(total) / 1e9
+}
+
+// openURL 用系统默认浏览器打开链接（ShellExecuteW，不依赖 PowerShell）。
+func openURL(url string) error {
+	verb, _ := syscall.UTF16PtrFromString("open")
+	target, _ := syscall.UTF16PtrFromString(url)
+	r, _, errno := procShellExecuteW.Call(0,
+		uintptr(unsafe.Pointer(verb)),
+		uintptr(unsafe.Pointer(target)),
+		0, 0, 1) // SW_SHOWNORMAL
+	if r <= 32 { // ShellExecute 成功返回 >32
+		return fmt.Errorf("ShellExecute 返回 %d（%v）", r, errno)
+	}
+	return nil
 }

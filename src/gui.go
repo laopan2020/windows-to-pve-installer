@@ -1,6 +1,6 @@
 // GUI 层：Gio（纯 Go 即时模式 UI，零运行时依赖，不依赖 WebView2/PowerShell）。
-// 中文字体运行时加载系统微软雅黑/黑体（C:\Windows\Fonts），不嵌大字体；
-// 系统字体缺失时回退 Gio 内置 Go 字体（中文可能缺字，但界面能开）。
+// 中文字体运行时加载系统微软雅黑/黑体（C:\Windows\Fonts），不嵌字体
+// （Gio 内置 gofont 字体集占约 4MB，已去掉以缩小 exe）。
 // 安装核心逻辑在 main.go runInstall，本文件只做界面与参数收集。
 package main
 
@@ -11,6 +11,7 @@ import (
 	"image"
 	"image/color"
 	_ "image/png"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,8 +22,8 @@ import (
 	"gioui.org/app"
 	"gioui.org/f32"
 	"gioui.org/font"
-	"gioui.org/font/gofont"
 	"gioui.org/font/opentype"
+	"gioui.org/io/pointer"
 	"gioui.org/io/system"
 	"gioui.org/layout"
 	"gioui.org/op"
@@ -46,6 +47,7 @@ var (
 	colMuted  = color.NRGBA{R: 0x5A, G: 0x62, B: 0x70, A: 0xFF}
 	colBorder = color.NRGBA{R: 0xC9, G: 0xCF, B: 0xD8, A: 0xFF}
 	colRed    = color.NRGBA{R: 0xC0, G: 0x39, B: 0x2B, A: 0xFF}
+	colLink   = color.NRGBA{R: 0x17, G: 0x69, B: 0xAA, A: 0xFF}
 	colLogBg  = color.NRGBA{R: 0x1B, G: 0x1E, B: 0x24, A: 0xFF}
 	colLogFg  = color.NRGBA{R: 0xC8, G: 0xD0, B: 0xDC, A: 0xFF}
 )
@@ -79,8 +81,11 @@ func guiLog(s string) {
 // ---- 表单数据与校验（逻辑与旧版一致） ----
 type formData struct {
 	Boot, NetMode, Disk, NIC, ISOSource, Version, Mirror int
+	FetchMode                                            int // 0=ISO内嵌 1=HTTP 2=独立分区
 	Host, Pass, Pass2, CIDR, GW, DNS                     string
 	DiskManual, CustomURL, LocalPath                     string
+	AnswerURL, CertFP, PartitionLabel                    string
+	CustomAnswer                                         string
 }
 
 var pendingCfg *config
@@ -88,12 +93,55 @@ var pendingUEFI bool
 var pendingISO isoChoice
 
 func prepare(f formData) (summary string, warnings []string, errMsg string) {
-	cfg := &config{password: f.Pass}
-	if len(cfg.password) < 8 {
-		return "", nil, "root 密码至少 8 位"
+	cfg := &config{password: f.Pass, customAnswer: f.CustomAnswer,
+		answerURL: strings.TrimSpace(f.AnswerURL), certFP: strings.TrimSpace(f.CertFP),
+		partitionLabel: strings.TrimSpace(f.PartitionLabel)}
+	switch f.FetchMode {
+	case 1:
+		cfg.fetchMode = "http"
+	case 2:
+		cfg.fetchMode = "partition"
+	default:
+		cfg.fetchMode = "iso"
 	}
-	if f.Pass2 != cfg.password {
-		return "", nil, "两次密码不一致"
+	if cfg.fetchMode == "http" {
+		if cfg.answerURL != "" {
+			u, err := url.Parse(cfg.answerURL)
+			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+				return "", nil, "answer URL 格式不对，应为 http://主机:8080/answer 这类完整地址（留空则由 DHCP/DNS 提供）"
+			}
+			if cfg.certFP != "" && u.Scheme != "https" {
+				return "", nil, "证书指纹只用于 https:// 的 answer URL，http:// 请清空指纹"
+			}
+		}
+		if cfg.certFP != "" {
+			hexOnly := strings.ReplaceAll(cfg.certFP, ":", "")
+			valid := len(hexOnly) == 64
+			for _, r := range hexOnly {
+				if !(r >= '0' && r <= '9' || r >= 'a' && r <= 'f' || r >= 'A' && r <= 'F') {
+					valid = false
+				}
+			}
+			if !valid {
+				return "", nil, "证书指纹应为 SHA256 指纹（64 位十六进制，可带冒号分隔）"
+			}
+		}
+	}
+	if cfg.fetchMode == "partition" {
+		label := cfg.partitionLabelOrDefault()
+		if len(label) > 64 || strings.ContainsAny(label, "/\\\"\x00") {
+			return "", nil, "分区卷标格式不对（不要含 / 或 \\，长度不超过 64）"
+		}
+	}
+	// http/partition 模式 answer 由服务端/分区提供，界面密码不注入 ISO，
+	// 不强制校验；iso 内嵌模式才校验密码。
+	if cfg.fetchMode == "iso" {
+		if len(cfg.password) < 8 {
+			return "", nil, "root 密码至少 8 位"
+		}
+		if f.Pass2 != cfg.password {
+			return "", nil, "两次密码不一致"
+		}
 	}
 	host := strings.TrimSpace(f.Host)
 	if host == "" {
@@ -107,7 +155,7 @@ func prepare(f formData) (summary string, warnings []string, errMsg string) {
 	cfg.static = f.NetMode == 1
 	if cfg.static {
 		cfg.cidr, cfg.gateway, cfg.dns = strings.TrimSpace(f.CIDR), strings.TrimSpace(f.GW), strings.TrimSpace(f.DNS)
-		if cfg.cidr == "" || cfg.gateway == "" || cfg.dns == "" {
+		if cfg.fetchMode == "iso" && (cfg.cidr == "" || cfg.gateway == "" || cfg.dns == "") {
 			return "", nil, "静态 IP 需填 IP/掩码、网关、DNS"
 		}
 	}
@@ -154,6 +202,7 @@ func prepare(f formData) (summary string, warnings []string, errMsg string) {
 				warnings = append(warnings, "无法从链接识别版本，官方自动安装需 PVE 8.2 及以上原版镜像。")
 			}
 			iso.urls = []string{u}
+			iso.custom = true
 		} else {
 			first := f.Mirror
 			if first < 0 || first >= len(downloadSources) {
@@ -170,6 +219,21 @@ func prepare(f formData) (summary string, warnings []string, errMsg string) {
 		uefi = true
 	case 2:
 		uefi = false
+	}
+	if cfg.fetchMode == "partition" && cfg.partitionLabelOrDefault() != "proxmox-ais" {
+		// 官方：自定义分区卷标自 PVE 8.3-1 起支持
+		if known, ok := checkVersion(iso.version); known {
+			parts := strings.Split(iso.version, ".")
+			if ok && len(parts) == 2 && parts[0] == "8" {
+				var minor int
+				fmt.Sscanf(parts[1], "%d", &minor)
+				if minor < 3 {
+					return "", nil, fmt.Sprintf("自定义分区卷标需 PVE 8.3 及以上（当前 %s），请换新版 ISO 或用默认卷标 proxmox-ais", iso.version)
+				}
+			}
+		} else {
+			warnings = append(warnings, "自定义分区卷标需 PVE 8.3 及以上 ISO，请确认版本。")
+		}
 	}
 	if uefi {
 		if out, _ := run("reg", "query", `HKLM\SYSTEM\CurrentControlSet\Control\SecureBoot\State`, "/v", "UEFISecureBootEnabled"); strings.Contains(out, "0x1") {
@@ -192,8 +256,21 @@ func prepare(f formData) (summary string, warnings []string, errMsg string) {
 	if verDesc == "" {
 		verDesc = "（本地 ISO）"
 	}
-	summary = fmt.Sprintf("目标硬盘：%s\n该硬盘将被全部清空，Windows 和所有数据都会被删除，且无法恢复！\n\n安装版本：PVE %s\n引导方式：%s\n主机名：%s\n网卡：%s\n网络：%s\n\n请确认已备份重要数据。",
-		diskDesc, verDesc, map[bool]string{true: "UEFI", false: "BIOS/Legacy"}[uefi], cfg.fqdn, nicDesc, netDesc)
+	if cfg.fetchMode == "iso" {
+		summary = fmt.Sprintf("目标硬盘：%s\n该硬盘将被全部清空，Windows 和所有数据都会被删除，且无法恢复！\n\n安装版本：PVE %s\n引导方式：%s\nanswer 获取：%s\n主机名：%s\n网卡：%s\n网络：%s\n\n请确认已备份重要数据。",
+			diskDesc, verDesc, map[bool]string{true: "UEFI", false: "BIOS/Legacy"}[uefi], cfg.fetchDesc(), cfg.fqdn, nicDesc, netDesc)
+		if strings.TrimSpace(cfg.customAnswer) != "" {
+			summary += "\n\n⚠ 本次使用自定义 answer.toml 配置（自定义配置中编辑的版本），不再使用界面选项自动生成的配置。"
+		}
+	} else {
+		summary = fmt.Sprintf("目标硬盘：%s\n该硬盘将被全部清空，Windows 和所有数据都会被删除，且无法恢复！\n\n安装版本：PVE %s\n引导方式：%s\nanswer 获取：%s\n\n主机名/密码/网络等由获取到的 answer.toml 决定，界面里填的不会注入 ISO。请确保服务端/分区里的 answer 选定的目标硬盘与上面一致。\n\n请确认已备份重要数据。",
+			diskDesc, verDesc, map[bool]string{true: "UEFI", false: "BIOS/Legacy"}[uefi], cfg.fetchDesc())
+		if cfg.fetchMode == "http" {
+			summary += "\n\n安装环境靠 DHCP 联网拉取 answer，请确保网线/DHCP 正常，服务端已启动。"
+		} else {
+			summary += fmt.Sprintf("\n\n请先把 answer.toml 放到卷标为 %s 的分区根目录，重启时该分区要能被机器读到。", cfg.partitionLabelOrDefault())
+		}
+	}
 	pendingCfg, pendingUEFI, pendingISO = cfg, uefi, iso
 	return summary, warnings, ""
 }
@@ -202,6 +279,7 @@ func doInstall(onDone func(bool)) {
 	cfg, uefi, iso := pendingCfg, pendingUEFI, pendingISO
 	guiLog("========== 开始制作 ==========")
 	guiLog("目标硬盘: " + cfg.diskDesc)
+	guiLog("answer 获取方式: " + cfg.fetchDesc())
 	for _, line := range strings.Split(cfg.answerTOML(), "\n") {
 		if strings.HasPrefix(line, "filter") || strings.HasPrefix(line, "disk-list") {
 			guiLog("  " + line)
@@ -225,6 +303,116 @@ func doInstall(onDone func(bool)) {
 		}()
 		runInstall(cfg, uefi, iso)
 	}()
+}
+
+// currentConfig 按当前界面选项宽松生成 config（不校验密码/ISO），
+// 供高级配置编辑器实时显示自动生成的 answer.toml。
+func currentConfig(f formData) *config {
+	cfg := &config{password: f.Pass, answerURL: strings.TrimSpace(f.AnswerURL),
+		certFP: strings.TrimSpace(f.CertFP), partitionLabel: strings.TrimSpace(f.PartitionLabel)}
+	switch f.FetchMode {
+	case 1:
+		cfg.fetchMode = "http"
+	case 2:
+		cfg.fetchMode = "partition"
+	default:
+		cfg.fetchMode = "iso"
+	}
+	host := strings.TrimSpace(f.Host)
+	if host == "" {
+		host = "pve"
+	}
+	if strings.Contains(host, ".") {
+		cfg.fqdn = host
+	} else {
+		cfg.fqdn = host + ".local"
+	}
+	cfg.static = f.NetMode == 1
+	if cfg.static {
+		cfg.cidr, cfg.gateway, cfg.dns = strings.TrimSpace(f.CIDR), strings.TrimSpace(f.GW), strings.TrimSpace(f.DNS)
+	}
+	if f.Disk == len(disks)+1 {
+		cfg.disk = strings.TrimSpace(f.DiskManual)
+		cfg.diskDesc = "手动盘名 " + cfg.disk
+	} else {
+		applyDisk(cfg, disks, f.Disk-1)
+	}
+	applyNIC(cfg, nics, f.NIC-1)
+	return cfg
+}
+
+// validateAnswerTOML 简单校验：必填段/必填键、每行格式、引号配平。
+// 只做基本检查，不代替官方 validate-answer。
+func validateAnswerTOML(txt string) string {
+	if strings.TrimSpace(txt) == "" {
+		return "配置为空"
+	}
+	sections := map[string]bool{}
+	keys := map[string]bool{}
+	section := ""
+	for i, raw := range strings.Split(txt, "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if strings.HasPrefix(line, "[") {
+			if !strings.HasSuffix(line, "]") || len(line) < 3 {
+				return fmt.Sprintf("第 %d 行段标题格式错误：%s", i+1, line)
+			}
+			section = strings.TrimSpace(line[1 : len(line)-1])
+			if section == "" {
+				return fmt.Sprintf("第 %d 行段名为空", i+1)
+			}
+			sections[section] = true
+			continue
+		}
+		eq := strings.Index(line, "=")
+		if eq <= 0 {
+			return fmt.Sprintf("第 %d 行格式错误（应为 key = value）：%s", i+1, line)
+		}
+		if section == "" {
+			return fmt.Sprintf("第 %d 行在任何 [段] 之前", i+1)
+		}
+		key := strings.TrimSpace(line[:eq])
+		val := strings.TrimSpace(line[eq+1:])
+		if key == "" || val == "" {
+			return fmt.Sprintf("第 %d 行键或值为空", i+1)
+		}
+		if strings.Count(strings.ReplaceAll(val, `\"`, ""), `"`)%2 != 0 {
+			return fmt.Sprintf("第 %d 行引号不配平", i+1)
+		}
+		if strings.HasPrefix(val, "[") && !strings.HasSuffix(val, "]") {
+			return fmt.Sprintf("第 %d 行数组未闭合（多行数组请写成一行）", i+1)
+		}
+		keys[section+"."+key] = true
+	}
+	for _, sec := range []string{"global", "network", "disk-setup"} {
+		if !sections[sec] {
+			return "缺少必填段 [" + sec + "]"
+		}
+	}
+	if !keys["global.root-password"] && !keys["global.root-password-hashed"] {
+		return "缺少 global.root-password（或 root-password-hashed）"
+	}
+	if !keys["global.fqdn"] && !keys["global.fqdn.source"] {
+		return "缺少 global.fqdn"
+	}
+	if !keys["network.source"] {
+		return "缺少 network.source"
+	}
+	if !keys["disk-setup.filesystem"] {
+		return "缺少 disk-setup.filesystem"
+	}
+	hasDisk := false
+	for k := range keys {
+		if k == "disk-setup.disk-list" || strings.HasPrefix(k, "disk-setup.filter.") {
+			hasDisk = true
+		}
+	}
+	if !hasDisk {
+		return "缺少 disk-setup 的 disk-list 或 filter.* 选盘设置"
+	}
+	return ""
 }
 
 type openFileName struct {
@@ -256,6 +444,24 @@ func browseISO() string {
 	return syscall.UTF16ToString(buf)
 }
 
+func saveFile(defaultName, filter, title, defExt string) string {
+	buf := make([]uint16, 1024)
+	copy(buf, syscall.StringToUTF16(defaultName))
+	ofn := openFileName{lStructSize: uint32(unsafe.Sizeof(openFileName{})),
+		lpstrFilter: u16(filter), lpstrFile: &buf[0], nMaxFile: 1024,
+		lpstrTitle: u16(title), lpstrDefExt: u16(defExt),
+		flags: 0x00000002 | 0x00000800} // OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST
+	r, _, _ := comdlg32.NewProc("GetSaveFileNameW").Call(uintptr(unsafe.Pointer(&ofn)))
+	if r == 0 {
+		return ""
+	}
+	return syscall.UTF16ToString(buf)
+}
+
+func saveISO(defaultName string) string {
+	return saveFile(defaultName, "ISO 镜像\x00*.iso\x00所有文件\x00*.*\x00", "导出自动安装 ISO", "iso")
+}
+
 // ---- 字体：运行时加载系统字体，零嵌入大字体 ----
 func loadTheme() *material.Theme {
 	var faces []font.FontFace
@@ -263,7 +469,7 @@ func loadTheme() *material.Theme {
 	if os.Getenv("WINDIR") == "" {
 		fontDir = `C:\Windows\Fonts`
 	}
-	for _, name := range []string{"msyh.ttc", "msyhbd.ttc", "simhei.ttf", "simsun.ttc", "deng.ttf"} {
+	for _, name := range []string{"msyh.ttc", "msyhbd.ttc", "simhei.ttf", "simsun.ttc", "deng.ttf", "msjh.ttc", "segoeui.ttf", "arial.ttf", "tahoma.ttf"} {
 		data, err := os.ReadFile(filepath.Join(fontDir, name))
 		if err != nil {
 			continue
@@ -278,7 +484,6 @@ func loadTheme() *material.Theme {
 			faces = append(faces, font.FontFace{Face: face})
 		}
 	}
-	faces = append(faces, gofont.Collection()...)
 	th := material.NewTheme()
 	th.Shaper = text.NewShaper(text.WithCollection(faces))
 	th.Palette.Bg = colBg
@@ -522,6 +727,36 @@ func labelMulti(th *material.Theme, size unit.Sp, txt string, col color.NRGBA) l
 	}
 }
 
+// flexSpacer 弹性空白：必须把分配到的宽度作为实际尺寸返回，
+// 否则 Gio Flex 会按 0 宽排后续控件，按钮就会紧挨在一起。
+func flexSpacer(gtx layout.Context) layout.Dimensions {
+	return layout.Dimensions{Size: image.Pt(gtx.Constraints.Max.X, 0)}
+}
+
+// linkLabel 链接样式文字：蓝色、下划线、hover 变橙、手型光标。
+func linkLabel(th *material.Theme, click *widget.Clickable, txt string) layout.Widget {
+	return func(gtx layout.Context) layout.Dimensions {
+		return click.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			pointer.CursorPointer.Add(gtx.Ops)
+			col := colLink
+			if click.Hovered() {
+				col = colOrange
+			}
+			dims := label(th, 12, txt, col)(gtx)
+			lineH := gtx.Dp(1)
+			if lineH < 1 {
+				lineH = 1
+			}
+			y := dims.Size.Y - lineH
+			paint.FillShape(gtx.Ops, col, clip.Rect{
+				Min: image.Pt(0, y),
+				Max: image.Pt(dims.Size.X, y+lineH),
+			}.Op())
+			return dims
+		})
+	}
+}
+
 // btn 自定义按钮：固定高度 + 文字实测垂直居中（material.Button 无行高设置，
 // 雅黑下文字偏上）。禁用时灰化，hover 时背景微调。
 func btn(th *material.Theme, click *widget.Clickable, txt string, bg, fg color.NRGBA, height, padX unit.Dp) layout.Widget {
@@ -631,7 +866,29 @@ type ui struct {
 	diskManual, customURL, localPath                     widget.Editor
 
 	startBtn, rebootBtn, browseBtn widget.Clickable
+	customBtn                      widget.Clickable
+	advBtn, advExport, advClose    widget.Clickable
+	advExportAnswer                widget.Clickable
+	advAutopveLink                 widget.Clickable
+	fetchMode                      dropdown
+	answerURL, certFP              widget.Editor
+	partitionLabel                 widget.Editor
+	advPanelOpen                   bool
+	advPanelErr                    string
+	advPanelList                   layout.List
+	exporting                      bool
+	advSave, advCancel, advReset   widget.Clickable
+	advDocLink                     widget.Clickable
+	advEditor                      widget.Editor
+	advOpen                        bool
+	advErr                         string
+	customAnswer                   string
 	minBtn, maxBtn, closeBtn       widget.Clickable
+	projectLink, updateLink        widget.Clickable
+	checkUpdateBtn                 widget.Clickable
+	updateTag, updateURL           string // 有新版时非空
+	updateMsg                      string // 底部栏右侧状态文字
+	updateChecking                 bool
 	maximized                      bool
 	modalOK, modalCancel           widget.Clickable
 
@@ -696,7 +953,8 @@ func main() {
 	u.isoSource = newDropdown([]string{"在线下载", "本地 ISO 文件"})
 	u.version = newDropdown(verItems)
 	u.mirror = newDropdown(srcItems)
-	for _, ed := range []*widget.Editor{&u.host, &u.pass, &u.pass2, &u.cidr, &u.gw, &u.dns, &u.diskManual, &u.customURL, &u.localPath} {
+	u.fetchMode = newDropdown([]string{"ISO 内嵌（默认）", "HTTP 网络获取", "独立分区"})
+	for _, ed := range []*widget.Editor{&u.host, &u.pass, &u.pass2, &u.cidr, &u.gw, &u.dns, &u.diskManual, &u.customURL, &u.localPath, &u.answerURL, &u.certFP, &u.partitionLabel} {
 		ed.SingleLine = true
 	}
 	u.pass.Mask = '*'
@@ -704,6 +962,8 @@ func main() {
 	u.host.SetText("pve")
 	u.gw.SetText("192.168.1.1")
 	u.dns.SetText("223.5.5.5")
+	u.partitionLabel.SetText("proxmox-ais")
+	u.advPanelList.Axis = layout.Vertical
 	u.page.Axis = layout.Vertical
 	u.logList.Axis = layout.Vertical
 	// 不用 ScrollToEnd：Gio 对 ScrollToEnd 列表永远底部对齐
@@ -723,9 +983,10 @@ func main() {
 		}
 	}
 
+	go u.checkUpdate(false) // 启动后台查新版，失败静默
 	go func() {
 		win = new(app.Window)
-		win.Option(app.Title("Proxmox VE 一键安装工具"),
+		win.Option(app.Title("Proxmox VE 一键安装工具 "+displayVersion()),
 			app.Decorated(false),
 			app.Size(unit.Dp(760), unit.Dp(840)),
 			app.MinSize(unit.Dp(520), unit.Dp(480)))
@@ -753,6 +1014,9 @@ func (u *ui) collect() formData {
 		Host: u.host.Text(), Pass: u.pass.Text(), Pass2: u.pass2.Text(),
 		CIDR: u.cidr.Text(), GW: u.gw.Text(), DNS: u.dns.Text(),
 		DiskManual: u.diskManual.Text(), CustomURL: u.customURL.Text(), LocalPath: u.localPath.Text(),
+		FetchMode: u.fetchMode.sel, AnswerURL: u.answerURL.Text(), CertFP: u.certFP.Text(),
+		PartitionLabel: u.partitionLabel.Text(),
+		CustomAnswer:   u.customAnswer,
 	}
 }
 
@@ -767,7 +1031,143 @@ func (u *ui) layout(gtx layout.Context) layout.Dimensions {
 			}
 		}()
 	}
-	if u.startBtn.Clicked(gtx) && u.admin && !u.running && u.modal == nil {
+	if u.customBtn.Clicked(gtx) && !u.running && u.modal == nil && !u.advOpen && !u.advPanelOpen {
+		if strings.TrimSpace(u.customAnswer) != "" {
+			u.advEditor.SetText(u.customAnswer)
+		} else {
+			u.advEditor.SetText(currentConfig(u.collect()).answerTOML())
+		}
+		u.advErr = ""
+		u.advOpen = true
+	}
+	if u.advOpen {
+		if u.advDocLink.Clicked(gtx) {
+			if err := openURL("https://pve.proxmox.com/wiki/Automated_Installation"); err != nil {
+				u.advErr = "打开官方文档失败：" + err.Error()
+			}
+		} else if u.advCancel.Clicked(gtx) {
+			u.advOpen = false
+		} else if u.advReset.Clicked(gtx) {
+			u.advEditor.SetText(currentConfig(u.collect()).answerTOML())
+			u.advErr = "已恢复默认（自动生成），保存后生效；也可直接取消关闭。"
+		} else if u.advSave.Clicked(gtx) {
+			txt := u.advEditor.Text()
+			if errMsg := validateAnswerTOML(txt); errMsg != "" {
+				u.advErr = "校验失败：" + errMsg
+			} else if strings.TrimSpace(txt) == strings.TrimSpace(currentConfig(u.collect()).answerTOML()) {
+				u.customAnswer = ""
+				u.advOpen = false
+				guiLog("高级配置与自动生成一致，使用自动生成配置。")
+			} else {
+				if !strings.HasSuffix(txt, "\n") {
+					txt += "\n"
+				}
+				u.customAnswer = txt
+				u.advOpen = false
+				guiLog("已保存自定义 answer.toml，开始制作时将使用自定义配置。")
+			}
+		}
+	}
+	if u.advBtn.Clicked(gtx) && !u.running && u.modal == nil && !u.advOpen && !u.advPanelOpen {
+		u.advPanelOpen = true
+	}
+	if u.advPanelOpen {
+		if u.advAutopveLink.Clicked(gtx) {
+			if err := openURL("https://github.com/natankeddem/autopve"); err != nil {
+				u.advPanelErr = "打开 autopve 链接失败：" + err.Error()
+			}
+		} else if u.advClose.Clicked(gtx) {
+			u.advPanelOpen = false
+		} else if u.advExportAnswer.Clicked(gtx) && !u.running {
+			// 导出当前 answer.toml：自定义版优先，否则按界面选项生成。
+			// 方便放到独立分区，或上传/粘贴到 autopve 等服务端。
+			f := u.collect()
+			txt := strings.TrimSpace(f.CustomAnswer)
+			if txt == "" {
+				if len(f.Pass) < 8 {
+					u.advPanelErr = "导出 answer.toml 前请先在主界面填至少 8 位 root 密码（或在自定义配置里保存完整配置）。"
+					txt = ""
+				} else if f.Pass2 != f.Pass {
+					u.advPanelErr = "两次密码不一致，改好再导出 answer.toml。"
+					txt = ""
+				} else {
+					txt = currentConfig(f).answerTOML()
+				}
+			}
+			if txt != "" {
+				if errMsg := validateAnswerTOML(txt); errMsg != "" {
+					u.advPanelErr = "answer.toml 校验失败：" + errMsg
+				} else {
+					u.advPanelErr = ""
+					if !strings.HasSuffix(txt, "\n") {
+						txt += "\n"
+					}
+					go func() {
+						dst := saveFile("answer.toml", "TOML 配置\x00*.toml\x00所有文件\x00*.*\x00", "导出 answer.toml", "toml")
+						if dst == "" {
+							return
+						}
+						if err := os.WriteFile(dst, []byte(txt), 0644); err != nil {
+							guiLog("[错误] 导出 answer.toml 失败: " + err.Error())
+						} else {
+							guiLog("已导出 answer.toml: " + dst + "（含 root 密码明文，注意保管）")
+						}
+						win.Invalidate()
+					}()
+				}
+			}
+		} else if u.advExport.Clicked(gtx) && !u.running {
+			_, warnings, errMsg := prepare(u.collect())
+			if errMsg != "" {
+				u.advPanelOpen = false
+				u.modal = &modalState{title: "提示", body: errMsg, okText: "知道了"}
+			} else {
+				for _, w := range warnings {
+					guiLog("[警告] " + w)
+				}
+				cfg, iso := pendingCfg, pendingISO
+				defName := strings.TrimSuffix(iso.isoName, ".iso") + "-auto.iso"
+				u.advPanelOpen = false
+				go func() {
+					dst := saveISO(defName)
+					if dst == "" {
+						return
+					}
+					u.running = true
+					u.exporting = true
+					win.Invalidate()
+					guiLog("========== 导出自动安装 ISO ==========")
+					guiLog("answer 获取方式: " + cfg.fetchDesc())
+					if cfg.fetchModeOrDefault() == "iso" && strings.TrimSpace(cfg.customAnswer) != "" {
+						guiLog("使用自定义 answer.toml 配置。")
+					}
+					ok := true
+					func() {
+						defer func() {
+							if r := recover(); r != nil {
+								ok = false
+								if fe, is := r.(fatalError); is {
+									guiLog("[错误] " + fe.msg)
+								} else {
+									guiLog(fmt.Sprintf("[错误] %v", r))
+								}
+							}
+						}()
+						exportAutoISO(cfg, iso, dst)
+					}()
+					u.running = false
+					u.exporting = false
+					if ok {
+						guiLog("导出完成。")
+					} else {
+						guiLog("导出失败，看上面错误信息。")
+					}
+					win.Invalidate()
+				}()
+			}
+		}
+	}
+	if u.startBtn.Clicked(gtx) && u.admin && !u.running && u.modal == nil && !u.advOpen && !u.advPanelOpen {
 		summary, warnings, errMsg := prepare(u.collect())
 		if errMsg != "" {
 			u.modal = &modalState{title: "提示", body: errMsg, okText: "知道了"}
@@ -895,6 +1295,25 @@ func (u *ui) layout(gtx layout.Context) layout.Dimensions {
 						}
 						return btn(th, &u.rebootBtn, "立即重启", colCard, colText, 36, 18)(gtx)
 					}),
+					layout.Rigid(layout.Spacer{Width: 10}.Layout),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						if u.running {
+							gtx = gtx.Disabled()
+						}
+						txt := "自定义配置"
+						if strings.TrimSpace(u.customAnswer) != "" {
+							txt = "自定义配置（已自定义）"
+						}
+						return btn(th, &u.customBtn, txt, colCard, colText, 36, 14)(gtx)
+					}),
+					layout.Rigid(layout.Spacer{Width: 10}.Layout),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						if u.running {
+							gtx = gtx.Disabled()
+						}
+						return btn(th, &u.advBtn, "高级", colCard, colText, 36, 14)(gtx)
+					}),
+					layout.Rigid(layout.Spacer{Width: 10}.Layout),
 					layout.Rigid(layout.Spacer{Width: 12}.Layout),
 					layout.Flexed(1, label(th, 12, "⚠ 重启将清空目标硬盘，包括 Windows", colRed)),
 				)
@@ -912,12 +1331,94 @@ func (u *ui) layout(gtx layout.Context) layout.Dimensions {
 				return sections[i](gtx)
 			})
 		}),
+		layout.Rigid(u.bottomBar),
 	)
 
 	if u.modal != nil {
 		u.modalView(gtx)
 	}
+	if u.advOpen {
+		u.advView(gtx)
+	}
+	if u.advPanelOpen {
+		u.advPanelView(gtx)
+	}
 	return dims
+}
+
+// checkUpdate 查 GitHub 最新版。manual=false 为启动自动检查，
+// 失败/无新版静默；manual=true 时底部栏显示结果。
+func (u *ui) checkUpdate(manual bool) {
+	if u.updateChecking {
+		return
+	}
+	u.updateChecking = true
+	if manual {
+		u.updateMsg = "正在检查更新…"
+		if win != nil {
+			win.Invalidate()
+		}
+	}
+	tag, url, err := checkLatestVersion()
+	u.updateChecking = false
+	switch {
+	case err != nil:
+		if manual {
+			u.updateMsg = "检查更新失败，请检查网络"
+		}
+	case isNewerVersion(tag, version):
+		u.updateTag, u.updateURL = tag, url
+		u.updateMsg = ""
+		guiLog(fmt.Sprintf("发现新版本 %s（当前 %s），点窗口底部链接下载。", tag, displayVersion()))
+	default:
+		u.updateTag, u.updateURL = "", ""
+		if manual {
+			u.updateMsg = "已是最新版 " + displayVersion()
+		}
+	}
+	if win != nil {
+		win.Invalidate()
+	}
+}
+
+// bottomBar 窗口最底部栏：左版本号+项目链接，右更新提示/检查更新。
+func (u *ui) bottomBar(gtx layout.Context) layout.Dimensions {
+	th := u.th
+	if u.projectLink.Clicked(gtx) {
+		openURL(projectURL)
+	}
+	if u.updateLink.Clicked(gtx) && u.updateURL != "" {
+		openURL(u.updateURL)
+	}
+	if u.checkUpdateBtn.Clicked(gtx) {
+		go u.checkUpdate(true)
+	}
+	h := gtx.Dp(36)
+	w := gtx.Constraints.Max.X
+	gtx.Constraints.Min.Y = h
+	gtx.Constraints.Max.Y = h
+	paint.FillShape(gtx.Ops, colCard, clip.Rect{Max: image.Pt(w, h)}.Op())
+	paint.FillShape(gtx.Ops, colBorder, clip.Rect{Max: image.Pt(w, gtx.Dp(1))}.Op())
+	return layout.Inset{Left: 16, Right: 16}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+			layout.Rigid(centerV(36, label(th, 12, displayVersion(), colMuted))),
+			layout.Rigid(layout.Spacer{Width: 12}.Layout),
+			layout.Rigid(centerV(36, linkLabel(th, &u.projectLink, "GitHub 项目 ↗"))),
+			layout.Flexed(1, flexSpacer),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				if u.updateTag != "" {
+					return centerV(36, linkLabel(th, &u.updateLink,
+						"发现新版本 "+u.updateTag+"，点此下载 ↗"))(gtx)
+				}
+				if u.updateMsg != "" {
+					return centerV(36, label(th, 12, u.updateMsg, colMuted))(gtx)
+				}
+				return layout.Dimensions{}
+			}),
+			layout.Rigid(layout.Spacer{Width: 12}.Layout),
+			layout.Rigid(centerV(36, linkLabel(th, &u.checkUpdateBtn, "检查更新"))),
+		)
+	})
 }
 
 // titleBar 无边框自绘标题栏：左图标+标题（拖动区），右最小化/最大化/关闭。
@@ -966,7 +1467,7 @@ func (u *ui) titleBar(gtx layout.Context) layout.Dimensions {
 		layout.Rigid(layout.Spacer{Width: 10}.Layout),
 		layout.Flexed(1, centerV(60, func(gtx layout.Context) layout.Dimensions {
 			return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-				layout.Rigid(label(th, 16, "Proxmox VE 一键安装", color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0xFF})),
+				layout.Rigid(label(th, 16, "Proxmox VE 一键安装 "+displayVersion(), color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0xFF})),
 				layout.Rigid(layout.Spacer{Height: 3}.Layout),
 				layout.Rigid(label(th, 12, "重启后自动安装 · 目标硬盘将被清空，请先备份",
 					color.NRGBA{R: 0xB9, G: 0xBF, B: 0xC9, A: 0xFF})),
@@ -1120,6 +1621,174 @@ func (u *ui) modalView(gtx layout.Context) {
 						)
 					}),
 				)
+			})
+		})
+	})
+}
+
+// advView 自定义配置编辑弹窗：显示当前 answer.toml 全文，可编辑。
+func (u *ui) advView(gtx layout.Context) {
+	th := u.th
+	paint.Fill(gtx.Ops, color.NRGBA{R: 0x14, G: 0x16, B: 0x1B, A: 0x8C})
+	layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		maxW := gtx.Dp(680)
+		if gtx.Constraints.Max.X < maxW {
+			maxW = gtx.Constraints.Max.X - gtx.Dp(24)
+		}
+		maxH := gtx.Dp(620)
+		if gtx.Constraints.Max.Y < maxH {
+			maxH = gtx.Constraints.Max.Y - gtx.Dp(24)
+		}
+		gtx.Constraints.Min.X = maxW
+		gtx.Constraints.Max.X = maxW
+		gtx.Constraints.Min.Y = maxH
+		gtx.Constraints.Max.Y = maxH
+		return box(gtx, colCard, color.NRGBA{}, func(gtx layout.Context) layout.Dimensions {
+			return layout.Inset{Top: 16, Bottom: 16, Left: 20, Right: 20}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+					layout.Rigid(label(th, 15, "自定义配置（answer.toml）", colText)),
+					layout.Rigid(layout.Spacer{Height: 8}.Layout),
+					layout.Rigid(labelMulti(th, 12, "下面是按当前界面选项实时生成的无人值守配置，可直接编辑（如文件系统、时区、SSH 公钥、ZFS/LVM 参数）。保存后开始制作将使用编辑版，不再用自动生成版；「恢复默认」回到自动生成。", colMuted)),
+					layout.Rigid(layout.Spacer{Height: 6}.Layout),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+							layout.Rigid(label(th, 12, "官方文档：", colMuted)),
+							layout.Rigid(linkLabel(th, &u.advDocLink, "Proxmox Automated Installation（answer.toml 格式说明）↗")),
+						)
+					}),
+					layout.Rigid(layout.Spacer{Height: 6}.Layout),
+					layout.Rigid(label(th, 12, "⚠ root 密码在下面是明文显示，注意不要让旁人看到或截图外发。", colRed)),
+					layout.Rigid(layout.Spacer{Height: 10}.Layout),
+					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+						return box(gtx, color.NRGBA{R: 0xF7, G: 0xF8, B: 0xFA, A: 0xFF}, colBorder, func(gtx layout.Context) layout.Dimensions {
+							return layout.Inset{Top: 8, Bottom: 8, Left: 10, Right: 10}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+								e := material.Editor(th, &u.advEditor, "")
+								e.Color = colText
+								e.TextSize = 12
+								e.LineHeight = 17
+								e.LineHeightScale = 1
+								return e.Layout(gtx)
+							})
+						})
+					}),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						if u.advErr == "" {
+							return layout.Dimensions{}
+						}
+						return layout.Inset{Top: 8}.Layout(gtx, labelMulti(th, 12, u.advErr, colRed))
+					}),
+					layout.Rigid(layout.Spacer{Height: 12}.Layout),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+							layout.Rigid(btn(th, &u.advReset, "恢复默认", colCard, colText, 36, 16)),
+							layout.Flexed(1, flexSpacer),
+							layout.Rigid(btn(th, &u.advCancel, "取消", colCard, colText, 36, 18)),
+							layout.Rigid(layout.Spacer{Width: 10}.Layout),
+							layout.Rigid(btn(th, &u.advSave, "保存自定义配置", colOrange,
+								color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0xFF}, 36, 18)),
+						)
+					}),
+				)
+			})
+		})
+	})
+}
+
+// advPanelView 高级功能面板：answer 获取方式（ISO 内嵌/HTTP/独立分区）、
+// 导出自动安装 ISO、导出 answer.toml。
+func (u *ui) advPanelView(gtx layout.Context) {
+	th := u.th
+	paint.Fill(gtx.Ops, color.NRGBA{R: 0x14, G: 0x16, B: 0x1B, A: 0x8C})
+	layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		maxW := gtx.Dp(600)
+		if gtx.Constraints.Max.X < maxW {
+			maxW = gtx.Constraints.Max.X - gtx.Dp(24)
+		}
+		maxH := gtx.Dp(700)
+		if gtx.Constraints.Max.Y < maxH {
+			maxH = gtx.Constraints.Max.Y - gtx.Dp(24)
+		}
+		gtx.Constraints.Min.X = maxW
+		gtx.Constraints.Max.X = maxW
+		gtx.Constraints.Min.Y = maxH
+		gtx.Constraints.Max.Y = maxH
+		return box(gtx, colCard, color.NRGBA{}, func(gtx layout.Context) layout.Dimensions {
+			return layout.Inset{Top: 16, Bottom: 16, Left: 20, Right: 20}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				// 获取方式条件字段
+				fetchRows := []layout.Widget{
+					field(th, "answer 获取方式（官方三种）", dd(th, &u.fetchMode)),
+				}
+				switch u.fetchMode.sel {
+				case 1: // HTTP
+					fetchRows = append(fetchRows,
+						field(th, "answer URL（留空 = DHCP option 250 / DNS TXT 提供）",
+							editorField(th, &u.answerURL, "http://192.168.1.10:8080/answer")),
+						field(th, "证书指纹（可选，仅 https，SHA256）",
+							editorField(th, &u.certFP, "AA:BB:…（自签名证书时填）")),
+						labelMulti(th, 12, "重启/启动后安装器靠 DHCP 联网，向该 URL 发送 POST 请求获取 answer.toml（不跟随重定向，URL 须指向最终地址）。服务端可用 autopve：GUI 配置，answer 托管在 http://host:8080/answer。", colMuted),
+						func(gtx layout.Context) layout.Dimensions {
+							return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+								layout.Rigid(label(th, 12, "服务端示例：", colMuted)),
+								layout.Rigid(linkLabel(th, &u.advAutopveLink, "natankeddem/autopve ↗")),
+							)
+						},
+					)
+				case 2: // 独立分区
+					fetchRows = append(fetchRows,
+						field(th, "分区卷标", editorField(th, &u.partitionLabel, "proxmox-ais")),
+						labelMulti(th, 12, "把 answer.toml 放到该卷标分区的根目录（可用下面「导出 answer.toml」生成），重启/启动时安装器自动读取。自定义卷标需 PVE 8.3 及以上 ISO。", colMuted),
+					)
+				default: // ISO 内嵌
+					fetchRows = append(fetchRows,
+						labelMulti(th, 12, "answer.toml 直接注入 ISO，本机安装和导出 ISO 都用界面选项（或自定义配置）生成的那份。", colMuted),
+					)
+				}
+				sections := []layout.Widget{
+					label(th, 15, "高级", colText),
+					card(th, "answer 获取方式", rows(fetchRows...)),
+					card(th, "导出", rows(
+						labelMulti(th, 12, "导出自动安装 ISO：按上面的获取方式生成 ISO 保存到自选位置，不改引导、不重启。刻 U 盘启动后 10 秒自动进入无人值守安装。ISO 来源同主界面（本地/在线下载）。", colMuted),
+						func(gtx layout.Context) layout.Dimensions {
+							return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									if u.running {
+										gtx = gtx.Disabled()
+									}
+									txt := "导出自动安装 ISO…"
+									if u.exporting {
+										txt = "导出中…"
+									}
+									return btn(th, &u.advExport, txt, colOrange,
+										color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0xFF}, 36, 18)(gtx)
+								}),
+								layout.Rigid(layout.Spacer{Width: 10}.Layout),
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									if u.running {
+										gtx = gtx.Disabled()
+									}
+									return btn(th, &u.advExportAnswer, "导出 answer.toml…", colCard, colText, 36, 16)(gtx)
+								}),
+							)
+						},
+						labelMulti(th, 12, "导出 answer.toml 方便放到独立分区，或上传到 autopve 等服务端。文件含 root 密码明文，注意保管。", colMuted),
+					)),
+				}
+				if u.advPanelErr != "" {
+					sections = append(sections, labelMulti(th, 12, u.advPanelErr, colRed))
+				}
+				sections = append(sections, func(gtx layout.Context) layout.Dimensions {
+					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+						layout.Flexed(1, flexSpacer),
+						layout.Rigid(btn(th, &u.advClose, "关闭", colCard, colText, 36, 18)),
+					)
+				})
+				return u.advPanelList.Layout(gtx, len(sections), func(gtx layout.Context, i int) layout.Dimensions {
+					w := sections[i]
+					if i > 0 {
+						return layout.Inset{Top: 12}.Layout(gtx, w)
+					}
+					return w(gtx)
+				})
 			})
 		})
 	})
