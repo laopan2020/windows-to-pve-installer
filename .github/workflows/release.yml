@@ -1,0 +1,68 @@
+name: Release
+
+# 推送 v* 标签（如 v1.1.0）自动测试、编译并发布 Release。
+# Go 版本固定 1.27.5（与 src/go.mod 一致），保证可复现构建。
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: src
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.5"
+          cache-dependency-path: src/go.sum
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: go test ./...
+
+      - name: Build exe (version from tag)
+        shell: pwsh
+        run: |
+          $version = "${{ github.ref_name }}"
+          $env:GOOS = "windows"
+          $env:GOARCH = "amd64"
+          $env:CGO_ENABLED = "0"
+          go build -trimpath -ldflags "-H windowsgui -s -w -X main.version=$version" -o ../pve-installer.exe .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: SHA256
+        shell: pwsh
+        working-directory: .
+        run: |
+          $hash = (Get-FileHash pve-installer.exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  pve-installer.exe" | Out-File -Encoding ascii pve-installer.exe.sha256
+          Get-Content pve-installer.exe.sha256
+
+      - name: Publish Release
+        shell: pwsh
+        working-directory: .
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $notes = @"
+          Windows 一键重装 Proxmox VE。双击 exe（管理员运行），填选项，重启自动安装官方 PVE ISO。
+          支持 UEFI/BIOS、选盘选网卡、本地/在线 ISO（在线下载自动校验官方 SHA256）。
+          只支持 PVE 8.2+ 原版 ISO，UEFI 需关闭 Secure Boot。会清空目标硬盘，先备份。
+          "@
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag pve-installer.exe pve-installer.exe.sha256 --clobber
+          } else {
+            gh release create $tag pve-installer.exe pve-installer.exe.sha256 --title $tag --notes $notes
+          }
