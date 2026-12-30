@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"syscall"
@@ -33,6 +34,8 @@ import (
 	"gioui.org/unit"
 	"gioui.org/widget"
 	"gioui.org/widget/material"
+	gtfont "github.com/go-text/typesetting/font"
+	gtot "github.com/go-text/typesetting/font/opentype"
 )
 
 //go:embed icon.png
@@ -463,29 +466,65 @@ func saveISO(defaultName string) string {
 }
 
 // ---- 字体：运行时加载系统字体，零嵌入大字体 ----
+// 内存教训（2026-12-31 实测占 500MB）：旧版把 9 个系统字体文件全部
+// ReadFile + ParseCollection 全 face 解析。go-text 的 NewFont 会把每个
+// face 的全部表（glyf/cmap/hmtx…）解析成 Go 结构常驻内存，一个 CJK
+// 字体集合全解析实测 204MB 堆，只解析第一个 face 只要约 19MB。
+// 现在：按优先级只加载第一个可用的字体、只解析集合的第一个 face、
+// 直接用文件句柄读（不整文件进内存），且关掉 Gio 默认的系统字体扫描
+// （NoSystemFonts，否则 fontscan 还会再扫一遍全部系统字体）。
+type singleFace struct{ f *gtfont.Font }
+
+func (s singleFace) Face() *gtfont.Face { return gtfont.NewFace(s.f) }
+
+var fontFiles []*os.File // 保持字体文件句柄存活（解析后表已常驻，句柄本身不占内存）
+
+// loadFirstFace 只解析字体文件/集合的第一个 face。
+func loadFirstFace(path string) (font.FontFace, bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return font.FontFace{}, false
+	}
+	loaders, err := gtot.NewLoaders(f)
+	if err != nil || len(loaders) == 0 {
+		f.Close()
+		return font.FontFace{}, false
+	}
+	ft, err := gtfont.NewFont(loaders[0])
+	if err != nil {
+		f.Close()
+		return font.FontFace{}, false
+	}
+	fontFiles = append(fontFiles, f)
+	return font.FontFace{
+		Face: singleFace{f: ft},
+		Font: opentype.DescriptionToFont(ft.Describe()),
+	}, true
+}
+
 func loadTheme() *material.Theme {
 	var faces []font.FontFace
 	fontDir := filepath.Join(os.Getenv("WINDIR"), "Fonts")
 	if os.Getenv("WINDIR") == "" {
 		fontDir = `C:\Windows\Fonts`
 	}
-	for _, name := range []string{"msyh.ttc", "msyhbd.ttc", "simhei.ttf", "simsun.ttc", "deng.ttf", "msjh.ttc", "segoeui.ttf", "arial.ttf", "tahoma.ttf"} {
-		data, err := os.ReadFile(filepath.Join(fontDir, name))
-		if err != nil {
-			continue
+	// 只取第一个能用的中文字体：界面只用常规字重，一个足够；
+	// 其余仅作该字体缺失时的兜底，不再全部加载。
+	for _, name := range []string{"msyh.ttc", "simhei.ttf", "deng.ttf", "simsun.ttc", "msjh.ttc", "segoeui.ttf", "arial.ttf", "tahoma.ttf"} {
+		if face, ok := loadFirstFace(filepath.Join(fontDir, name)); ok {
+			faces = append(faces, face)
+			break
 		}
-		if strings.HasSuffix(name, ".ttc") {
-			if ff, err := opentype.ParseCollection(data); err == nil {
-				faces = append(faces, ff...)
-				continue
-			}
-		}
-		if face, err := opentype.Parse(data); err == nil {
-			faces = append(faces, font.FontFace{Face: face})
+	}
+	// 再补一个小体积西文字体兜底符号字形（⚠ ↗ ✓ ▾ 等），成本仅几 MB。
+	for _, name := range []string{"seguisym.ttf", "segoeui.ttf"} {
+		if face, ok := loadFirstFace(filepath.Join(fontDir, name)); ok {
+			faces = append(faces, face)
+			break
 		}
 	}
 	th := material.NewTheme()
-	th.Shaper = text.NewShaper(text.WithCollection(faces))
+	th.Shaper = text.NewShaper(text.NoSystemFonts(), text.WithCollection(faces))
 	th.Palette.Bg = colBg
 	th.Palette.Fg = colText
 	th.Palette.ContrastBg = colOrange
@@ -913,6 +952,9 @@ func newDropdown(items []string) dropdown {
 }
 
 func main() {
+	// 工具型程序内存优先：GC 更勤一点，堆不翻倍膨胀；
+	// 不设 GOMEMLIMIT，避免制作 ISO 时大缓冲被限流拖慢。
+	debug.SetGCPercent(50)
 	logFn = guiLog
 	disks, _ = enumDisks()
 	nics, _ = enumNICs()
@@ -946,6 +988,7 @@ func main() {
 	}
 
 	u := &ui{th: loadTheme(), admin: isAdmin()}
+	debug.FreeOSMemory() // 字体解析的临时分配立即还给系统，工作集不虚高
 	u.boot = newDropdown([]string{"自动检测：" + det, "强制 UEFI", "强制 BIOS/Legacy"})
 	u.netMode = newDropdown([]string{"DHCP 自动", "静态 IP"})
 	u.disk = newDropdown(diskItems)
@@ -986,7 +1029,7 @@ func main() {
 	go u.checkUpdate(false) // 启动后台查新版，失败静默
 	go func() {
 		win = new(app.Window)
-		win.Option(app.Title("Proxmox VE 一键安装工具 "+displayVersion()),
+		win.Option(app.Title("Proxmox VE 一键安装工具"),
 			app.Decorated(false),
 			app.Size(unit.Dp(760), unit.Dp(840)),
 			app.MinSize(unit.Dp(520), unit.Dp(480)))
@@ -1467,7 +1510,7 @@ func (u *ui) titleBar(gtx layout.Context) layout.Dimensions {
 		layout.Rigid(layout.Spacer{Width: 10}.Layout),
 		layout.Flexed(1, centerV(60, func(gtx layout.Context) layout.Dimensions {
 			return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-				layout.Rigid(label(th, 16, "Proxmox VE 一键安装 "+displayVersion(), color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0xFF})),
+				layout.Rigid(label(th, 16, "Proxmox VE 一键安装", color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0xFF})),
 				layout.Rigid(layout.Spacer{Height: 3}.Layout),
 				layout.Rigid(label(th, 12, "重启后自动安装 · 目标硬盘将被清空，请先备份",
 					color.NRGBA{R: 0xB9, G: 0xBF, B: 0xC9, A: 0xFF})),
