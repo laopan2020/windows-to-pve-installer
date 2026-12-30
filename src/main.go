@@ -55,7 +55,7 @@ func zstdDecompress(data []byte) []byte {
 
 const workDir = `C:\pve-install`
 
-// version 由编译时 ldflags -X main.version=v1.1.0 注入，本地编译默认 dev。
+// version 由编译时 ldflags -X main.version=v1.1.1 注入，本地编译默认 dev。
 var version = "dev"
 
 const projectURL = "https://github.com/laopan2020/windows-to-pve-installer"
