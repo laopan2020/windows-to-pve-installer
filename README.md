@@ -21,7 +21,7 @@ Windows 一键重装 Proxmox VE：双击 exe，填好选项，重启自动安装
 ## 说明
 
 - 只支持 PVE 8.2 及以上**原版** ISO（官方自动安装自 8.2 引入）；第三方修改过的 ISO 可能不兼容。
-- 支持 UEFI 和 BIOS/Legacy 引导的 x86_64 机器，自动检测；不支持 ARM。
+- 本机安装支持 UEFI 和 BIOS/Legacy 引导的 x86_64 机器，自动检测。官方 arm64 ISO（9.2/9.3，`proxmox-ve_<版本>-arm64.iso`）可在线下载或选本地文件，但只能用「高级 → 导出自动安装 ISO」导出后刻 U 盘到 ARM 机器装（本机 x86 装不了，点「开始制作」会被拦截提示）；Windows on ARM 本机安装暂不支持（exe 为 x64）。
 - 引导是临时第一启动：安装失败重启自动回 Windows，永久启动顺序不变。若重启直接进 Windows，进 BIOS 启动菜单手动选 `Install Proxmox VE`。
 - C 盘需要至少约 4GB 空闲，内存建议至少 4GB。
 - 多硬盘机器务必选对目标盘。
@@ -33,6 +33,7 @@ Windows 一键重装 Proxmox VE：双击 exe，填好选项，重启自动安装
 - 「高级」里可导出自动安装 ISO：按当前配置生成 ISO 保存到自选位置，不改引导、不重启；刻 U 盘启动后 10 秒自动进入无人值守安装。
 - 「高级」里可选 answer 获取方式（官方三种）：ISO 内嵌（默认）；HTTP 网络获取（填 answer URL，如 autopve 服务端的 `http://host:8080/answer`，留空则由 DHCP option 250 / DNS TXT 提供，https 可填证书 SHA256 指纹）；独立分区（把 answer.toml 放到卷标 `proxmox-ais` 分区根目录，自定义卷标需 PVE 8.3+）。本机安装和导出 ISO 都按所选方式写入 `auto-installer-mode.toml`；http/分区模式下主机名/密码/网络由获取到的 answer 决定。服务端示例：[natankeddem/autopve](https://github.com/natankeddem/autopve)。
 - 「高级」里可导出 answer.toml 文件，方便放到独立分区或上传到服务端（含 root 密码明文，注意保管）。
+- 「高级 → 首次开机脚本」：装完首次开机自动跑一次（官方 `[first-boot]`，需 PVE 8.3+）。可粘贴脚本、选择脚本文件（读入编辑框）或选择 Linux ELF 二进制文件（原样注入 ISO 根目录 `proxmox-first-boot` 自动运行，建议静态链接，最大 1 MiB；二进制须与 ISO 同架构——x86_64 ISO 配 x86_64、arm64 ISO 配 aarch64，选错或 Windows exe 会被拦截，脚本不限架构），也可填 URL（from-url 下载执行，脚本或二进制均可）。脚本没写 `#!` 自动补 `#!/bin/sh`；执行时机可选完全启动后（fully-up，默认）/网络通后/网络起来前。本机安装和导出 ISO 都带上；自定义配置里已写 `[first-boot]` 时以自定义为准。
 
 ## 原理
 
@@ -44,7 +45,7 @@ Windows 一键重装 Proxmox VE：双击 exe，填好选项，重启自动安装
 
 ```bash
 cd src
-GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-H windowsgui -s -w -X main.version=v1.1.3" -o ../pve-installer.exe .
+GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-H windowsgui -s -w -X main.version=v1.1.4" -o ../pve-installer.exe .
 ```
 
 不带 `-X main.version=...` 时界面版本显示 `dev`。推送 `v*` 标签后 GitHub Actions 自动测试、编译并发布 Release（附 exe 和 SHA256 校验文件）。
