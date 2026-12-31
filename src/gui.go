@@ -26,6 +26,7 @@ import (
 	"gioui.org/f32"
 	"gioui.org/font"
 	"gioui.org/font/opentype"
+	"gioui.org/io/key"
 	"gioui.org/io/pointer"
 	"gioui.org/io/system"
 	"gioui.org/layout"
@@ -44,17 +45,18 @@ import (
 var iconPNG []byte
 
 var (
-	colBg     = color.NRGBA{R: 0xEE, G: 0xF0, B: 0xF3, A: 0xFF}
-	colCard   = color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0xFF}
-	colDark   = color.NRGBA{R: 0x23, G: 0x27, B: 0x2E, A: 0xFF}
-	colOrange = color.NRGBA{R: 0xE5, G: 0x70, B: 0x00, A: 0xFF}
-	colText   = color.NRGBA{R: 0x23, G: 0x27, B: 0x2E, A: 0xFF}
-	colMuted  = color.NRGBA{R: 0x5A, G: 0x62, B: 0x70, A: 0xFF}
-	colBorder = color.NRGBA{R: 0xC9, G: 0xCF, B: 0xD8, A: 0xFF}
-	colRed    = color.NRGBA{R: 0xC0, G: 0x39, B: 0x2B, A: 0xFF}
-	colLink   = color.NRGBA{R: 0x17, G: 0x69, B: 0xAA, A: 0xFF}
-	colLogBg  = color.NRGBA{R: 0x1B, G: 0x1E, B: 0x24, A: 0xFF}
-	colLogFg  = color.NRGBA{R: 0xC8, G: 0xD0, B: 0xDC, A: 0xFF}
+	colBg       = color.NRGBA{R: 0xEE, G: 0xF0, B: 0xF3, A: 0xFF}
+	colCard     = color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0xFF}
+	colDark     = color.NRGBA{R: 0x23, G: 0x27, B: 0x2E, A: 0xFF}
+	colBackdrop = color.NRGBA{R: 0x14, G: 0x16, B: 0x1B, A: 0x8C} // 弹窗遮罩
+	colOrange   = color.NRGBA{R: 0xE5, G: 0x70, B: 0x00, A: 0xFF}
+	colText     = color.NRGBA{R: 0x23, G: 0x27, B: 0x2E, A: 0xFF}
+	colMuted    = color.NRGBA{R: 0x5A, G: 0x62, B: 0x70, A: 0xFF}
+	colBorder   = color.NRGBA{R: 0xC9, G: 0xCF, B: 0xD8, A: 0xFF}
+	colRed      = color.NRGBA{R: 0xC0, G: 0x39, B: 0x2B, A: 0xFF}
+	colLink     = color.NRGBA{R: 0x17, G: 0x69, B: 0xAA, A: 0xFF}
+	colLogBg    = color.NRGBA{R: 0x1B, G: 0x1E, B: 0x24, A: 0xFF}
+	colLogFg    = color.NRGBA{R: 0xC8, G: 0xD0, B: 0xDC, A: 0xFF}
 )
 
 var (
@@ -367,10 +369,15 @@ func guiLog(s string) {
 // ---- 表单数据与校验（逻辑与旧版一致） ----
 type formData struct {
 	Boot, NetMode, Disk, NIC, ISOSource, Version, Mirror int
+	Arch                                                 int // 在线下载架构 0=x86_64 1=arm64
 	FetchMode                                            int // 0=ISO内嵌 1=HTTP 2=独立分区
 	Host, Pass, Pass2, CIDR, GW, DNS                     string
 	DiskManual, CustomURL, LocalPath                     string
 	AnswerURL, CertFP, PartitionLabel                    string
+	FirstBootMode, FirstBootOrdering                     int // 方式 0=不启用 1=粘贴/选择文件 2=URL；时机 0=fully-up 1=network-online 2=before-network
+	FirstBootScript, FirstBootURL                        string
+	FirstBootFile                                        []byte // 选择的 ELF 二进制（与 ISO 同架构），非空优先注入
+	FirstBootFileName                                    string
 	CustomAnswer                                         string
 }
 
@@ -378,7 +385,58 @@ var pendingCfg *config
 var pendingUEFI bool
 var pendingISO isoChoice
 
-func prepare(f formData) (summary string, warnings []string, errMsg string) {
+// applyFirstBoot 把界面首次开机脚本选项写进 config。
+func applyFirstBoot(cfg *config, f formData) {
+	switch f.FirstBootMode {
+	case 1:
+		cfg.firstBootMode = "iso"
+	case 2:
+		cfg.firstBootMode = "url"
+	}
+	cfg.firstBootScript = f.FirstBootScript
+	cfg.firstBootFile = f.FirstBootFile
+	cfg.firstBootFileName = f.FirstBootFileName
+	cfg.firstBootURL = strings.TrimSpace(f.FirstBootURL)
+	cfg.firstBootOrdering = []string{"fully-up", "network-online", "before-network"}[min(max(f.FirstBootOrdering, 0), 2)]
+}
+
+// validateFirstBoot 校验生效的首次开机脚本配置（自定义段优先）。
+func validateFirstBoot(cfg *config) string {
+	fb := cfg.firstBoot()
+	switch fb.mode {
+	case "iso":
+		if len(cfg.firstBootFile) > 0 {
+			if len(cfg.firstBootFile) > firstBootMaxSize {
+				return "首次开机二进制超过官方上限 1 MiB"
+			}
+			if msg, _ := validateFirstBootELF(cfg.firstBootFile, cfg.isoArch); msg != "" {
+				return "首次开机二进制不合规：" + msg
+			}
+			break
+		}
+		script := cfg.normalizedFirstBootScript()
+		if script == "" {
+			if fb.custom {
+				return "自定义配置里 [first-boot] 是 from-iso，但还没填脚本/选文件：请到「高级 → 首次开机脚本」选「粘贴/选择文件」填入脚本或选择二进制（会注入 ISO 根目录 proxmox-first-boot）"
+			}
+			return "首次开机脚本选了「粘贴/选择文件」但内容为空，请填脚本、选择文件或改回不启用"
+		}
+		if len(script) > firstBootMaxSize {
+			return "首次开机脚本超过官方上限 1 MiB，请精简"
+		}
+	case "url":
+		u, err := url.Parse(fb.url)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return "首次开机脚本 URL 格式不对，应为 http://主机/first-boot.sh 这类完整地址"
+		}
+	}
+	return ""
+}
+
+// prepareFor 按界面选项生成 config 并校验。export=false 为本机安装
+// （arm64 ISO 拦截，当前 x86 机器装不了）；export=true 为导出自动
+// 安装 ISO（arm64 完整支持，刻 U 盘到 ARM 机器装）。
+func prepareFor(f formData, export bool) (summary string, warnings []string, errMsg string) {
 	cfg := &config{password: f.Pass, customAnswer: f.CustomAnswer,
 		answerURL: strings.TrimSpace(f.AnswerURL), certFP: strings.TrimSpace(f.CertFP),
 		partitionLabel: strings.TrimSpace(f.PartitionLabel)}
@@ -390,6 +448,8 @@ func prepare(f formData) (summary string, warnings []string, errMsg string) {
 	default:
 		cfg.fetchMode = "iso"
 	}
+	applyFirstBoot(cfg, f)
+	// 首次开机二进制校验要等 ISO 架构定下来（见下面 iso 确定后）。
 	if cfg.fetchMode == "http" {
 		if cfg.answerURL != "" {
 			u, err := url.Parse(cfg.answerURL)
@@ -459,7 +519,7 @@ func prepare(f formData) (summary string, warnings []string, errMsg string) {
 	var iso isoChoice
 	if f.ISOSource == 1 {
 		p := strings.Trim(f.LocalPath, "\"' ")
-		v, err := validatePVEISO(p)
+		v, arch, err := validatePVEISO(p)
 		if err != nil {
 			return "", nil, "ISO 校验失败：" + err.Error()
 		}
@@ -468,13 +528,22 @@ func prepare(f formData) (summary string, warnings []string, errMsg string) {
 		} else if !known {
 			warnings = append(warnings, "无法从文件名识别 ISO 版本。官方自动安装需 PVE 8.2 及以上原版镜像，第三方修改镜像可能不兼容。")
 		}
-		iso = isoChoice{localPath: p, version: v, isoName: filepath.Base(p)}
+		if arch == "" {
+			warnings = append(warnings, "无法识别 ISO 架构，按 x86_64 处理；arm64 ISO 请用官方文件名（带 -arm64）。")
+			arch = "amd64"
+		}
+		iso = isoChoice{localPath: p, version: v, isoName: filepath.Base(p), arch: arch}
 	} else {
-		if f.Version < 0 || f.Version >= len(pveVersions) {
+		arch := "amd64"
+		if f.Arch == 1 {
+			arch = "arm64"
+		}
+		versions := pveVersionsForArch(arch)
+		if f.Version < 0 || f.Version >= len(versions) {
 			f.Version = 0
 		}
-		version := pveVersions[f.Version]
-		iso = isoChoice{version: version, isoName: "proxmox-ve_" + version + ".iso"}
+		version := versions[f.Version]
+		iso = isoChoice{version: version, isoName: isoNameFor(version, arch), arch: arch}
 		if f.Mirror == len(downloadSources) {
 			u := strings.TrimSpace(f.CustomURL)
 			if u == "" {
@@ -487,6 +556,14 @@ func prepare(f formData) (summary string, warnings []string, errMsg string) {
 			} else {
 				warnings = append(warnings, "无法从链接识别版本，官方自动安装需 PVE 8.2 及以上原版镜像。")
 			}
+			if a := archFromName(u); a != "" {
+				iso.arch = a
+			}
+			if base := filepath.Base(strings.Split(strings.Split(u, "?")[0], "#")[0]); strings.HasSuffix(strings.ToLower(base), ".iso") {
+				iso.isoName = base
+			} else {
+				iso.isoName = isoNameFor(version, iso.arch)
+			}
 			iso.urls = []string{u}
 			iso.custom = true
 		} else {
@@ -497,6 +574,31 @@ func prepare(f formData) (summary string, warnings []string, errMsg string) {
 			for i := range downloadSources {
 				iso.urls = append(iso.urls, downloadSources[(first+i)%len(downloadSources)].base+iso.isoName)
 			}
+		}
+	}
+	cfg.isoArch = iso.arch
+	if iso.arch == "arm64" && !export {
+		return "", nil, "当前选的是 arm64 ISO，本机是 x86 机器装不了。请到「高级 → 导出自动安装 ISO」导出后刻 U 盘，到 ARM 机器上安装；或把架构改回 x86_64。"
+	}
+	if msg := validateFirstBoot(cfg); msg != "" {
+		return "", nil, msg
+	}
+	if cfg.firstBootEnabled() {
+		// 官方 [first-boot] 自 PVE 8.3-1 引入，8.2 不认。
+		if known, _ := checkVersion(iso.version); known {
+			parts := strings.Split(iso.version, ".")
+			if len(parts) == 2 && parts[0] == "8" {
+				var minor int
+				fmt.Sscanf(parts[1], "%d", &minor)
+				if minor < 3 {
+					return "", nil, fmt.Sprintf("首次开机脚本需 PVE 8.3 及以上（当前 %s），请换新版 ISO 或在「高级」里关闭首次开机脚本", iso.version)
+				}
+			}
+		} else {
+			warnings = append(warnings, "首次开机脚本需 PVE 8.3 及以上 ISO，请确认版本。")
+		}
+		if cfg.fetchMode != "iso" && !cfg.firstBoot().custom {
+			warnings = append(warnings, "answer 获取方式不是 ISO 内嵌：首次开机脚本段已写进导出的 answer.toml，但服务端/分区里的 answer 也必须含 [first-boot] 才会生效（脚本/二进制文件已注入 ISO）。")
 		}
 	}
 	uefi, _ := detectUEFI()
@@ -542,6 +644,7 @@ func prepare(f formData) (summary string, warnings []string, errMsg string) {
 	if verDesc == "" {
 		verDesc = "（本地 ISO）"
 	}
+	verDesc += "（" + archDisplay(iso.arch) + "）"
 	if cfg.fetchMode == "iso" {
 		summary = fmt.Sprintf("目标硬盘：%s\n该硬盘将被全部清空，Windows 和所有数据都会被删除，且无法恢复！\n\n安装版本：PVE %s\n引导方式：%s\nanswer 获取：%s\n主机名：%s\n网卡：%s\n网络：%s\n\n请确认已备份重要数据。",
 			diskDesc, verDesc, map[bool]string{true: "UEFI", false: "BIOS/Legacy"}[uefi], cfg.fetchDesc(), cfg.fqdn, nicDesc, netDesc)
@@ -557,6 +660,9 @@ func prepare(f formData) (summary string, warnings []string, errMsg string) {
 			summary += fmt.Sprintf("\n\n请先把 answer.toml 放到卷标为 %s 的分区根目录，重启时该分区要能被机器读到。", cfg.partitionLabelOrDefault())
 		}
 	}
+	if d := cfg.firstBootDesc(); d != "" {
+		summary += "\n\n" + d + "（需 PVE 8.3+）。"
+	}
 	pendingCfg, pendingUEFI, pendingISO = cfg, uefi, iso
 	return summary, warnings, ""
 }
@@ -566,6 +672,9 @@ func doInstall(onDone func(bool)) {
 	guiLog("========== 开始制作 ==========")
 	guiLog("目标硬盘: " + cfg.diskDesc)
 	guiLog("answer 获取方式: " + cfg.fetchDesc())
+	if d := cfg.firstBootDesc(); d != "" {
+		guiLog(d)
+	}
 	for _, line := range strings.Split(cfg.answerTOML(), "\n") {
 		if strings.HasPrefix(line, "filter") || strings.HasPrefix(line, "disk-list") {
 			guiLog("  " + line)
@@ -624,6 +733,7 @@ func currentConfig(f formData) *config {
 		applyDisk(cfg, disks, f.Disk-1)
 	}
 	applyNIC(cfg, nics, f.NIC-1)
+	applyFirstBoot(cfg, f)
 	return cfg
 }
 
@@ -698,6 +808,21 @@ func validateAnswerTOML(txt string) string {
 	if !hasDisk {
 		return "缺少 disk-setup 的 disk-list 或 filter.* 选盘设置"
 	}
+	if sections["first-boot"] {
+		kv, _ := parseFirstBootSection(txt)
+		switch kv["source"] {
+		case "from-iso":
+		case "from-url":
+			if kv["url"] == "" {
+				return "[first-boot] source = \"from-url\" 时必须填 url"
+			}
+		default:
+			return "[first-boot] source 只能是 \"from-iso\" 或 \"from-url\"（官方没有 from-dhcp）"
+		}
+		if o := kv["ordering"]; o != "" && o != "before-network" && o != "network-online" && o != "fully-up" {
+			return "[first-boot] ordering 只能是 before-network / network-online / fully-up"
+		}
+	}
 	return ""
 }
 
@@ -723,6 +848,23 @@ func browseISO() string {
 	ofn := openFileName{lStructSize: uint32(unsafe.Sizeof(openFileName{})),
 		lpstrFilter: u16("ISO 镜像\x00*.iso\x00所有文件\x00*.*\x00"), lpstrFile: &buf[0], nMaxFile: 1024,
 		lpstrTitle: u16("选择 PVE ISO（需 8.2 及以上原版镜像）"), flags: 0x00001000 | 0x00000800}
+	r, _, _ := comdlg32.NewProc("GetOpenFileNameW").Call(uintptr(unsafe.Pointer(&ofn)))
+	if r == 0 {
+		return ""
+	}
+	return syscall.UTF16ToString(buf)
+}
+
+// browseFirstBootFile 选择首次开机脚本/二进制文件，owner 设主窗口
+// 使系统文件对话框对主窗口模态。
+func (u *ui) browseFirstBootFile() string {
+	buf := make([]uint16, 1024)
+	ofn := openFileName{lStructSize: uint32(unsafe.Sizeof(openFileName{})),
+		hwndOwner:   u.hwnd,
+		lpstrFilter: u16("脚本/二进制\x00*.sh;*.bash;*.elf;*.bin\x00所有文件\x00*.*\x00"),
+		lpstrFile:   &buf[0], nMaxFile: 1024,
+		lpstrTitle: u16("选择首次开机脚本或 Linux 二进制（最大 1 MiB）"),
+		flags:      0x00001000 | 0x00000800} // OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST
 	r, _, _ := comdlg32.NewProc("GetOpenFileNameW").Call(uintptr(unsafe.Pointer(&ofn)))
 	if r == 0 {
 		return ""
@@ -1199,6 +1341,8 @@ type ui struct {
 	th *material.Theme
 
 	boot, netMode, disk, nic, isoSource, version, mirror dropdown
+	arch                                                 dropdown
+	versionArch                                          int // version 下拉当前对应的架构下标
 	host, pass, pass2, cidr, gw, dns                     widget.Editor
 	diskManual, customURL, localPath                     widget.Editor
 
@@ -1210,6 +1354,15 @@ type ui struct {
 	fetchMode                      dropdown
 	answerURL, certFP              widget.Editor
 	partitionLabel                 widget.Editor
+	firstBootMode, firstBootTiming dropdown
+	firstBootScript, firstBootURL  widget.Editor
+	firstBootFileBtn               widget.Clickable
+	firstBootClearBtn              widget.Clickable
+	firstBootFileData              []byte // 已选 ELF 二进制（与 ISO 同架构）
+	firstBootFileName              string // 已选文件名（脚本/二进制）
+	firstBootFileInfo              string // 已选文件说明/警告
+	firstBootLoadedScript          string // 选文件读入编辑框时的脚本快照，改动后文件名失效
+	modalBackdrop                  widget.Clickable
 	advPanelOpen                   bool
 	advPanelErr                    string
 	advPanelList                   layout.List
@@ -1297,10 +1450,13 @@ func main() {
 	u.disk = newDropdown(diskItems)
 	u.nic = newDropdown(nicItems)
 	u.isoSource = newDropdown([]string{"在线下载", "本地 ISO 文件"})
+	u.arch = newDropdown([]string{"x86_64（本机安装/导出）", "arm64（仅导出 ISO）"})
 	u.version = newDropdown(verItems)
 	u.mirror = newDropdown(srcItems)
 	u.fetchMode = newDropdown([]string{"ISO 内嵌（默认）", "HTTP 网络获取", "独立分区"})
-	for _, ed := range []*widget.Editor{&u.host, &u.pass, &u.pass2, &u.cidr, &u.gw, &u.dns, &u.diskManual, &u.customURL, &u.localPath, &u.answerURL, &u.certFP, &u.partitionLabel} {
+	u.firstBootMode = newDropdown([]string{"不启用", "粘贴/选择文件（注入 ISO）", "脚本 URL（from-url）"})
+	u.firstBootTiming = newDropdown([]string{"完全启动后 fully-up（默认）", "网络通后 network-online", "网络起来前 before-network"})
+	for _, ed := range []*widget.Editor{&u.host, &u.pass, &u.pass2, &u.cidr, &u.gw, &u.dns, &u.diskManual, &u.customURL, &u.localPath, &u.answerURL, &u.certFP, &u.partitionLabel, &u.firstBootURL} {
 		ed.SingleLine = true
 	}
 	u.pass.Mask = '*'
@@ -1361,20 +1517,126 @@ func main() {
 func (u *ui) collect() formData {
 	return formData{
 		Boot: u.boot.sel, NetMode: u.netMode.sel, Disk: u.disk.sel, NIC: u.nic.sel,
-		ISOSource: u.isoSource.sel, Version: u.version.sel, Mirror: u.mirror.sel,
+		ISOSource: u.isoSource.sel, Version: u.version.sel, Mirror: u.mirror.sel, Arch: u.arch.sel,
 		Host: u.host.Text(), Pass: u.pass.Text(), Pass2: u.pass2.Text(),
 		CIDR: u.cidr.Text(), GW: u.gw.Text(), DNS: u.dns.Text(),
 		DiskManual: u.diskManual.Text(), CustomURL: u.customURL.Text(), LocalPath: u.localPath.Text(),
 		FetchMode: u.fetchMode.sel, AnswerURL: u.answerURL.Text(), CertFP: u.certFP.Text(),
 		PartitionLabel: u.partitionLabel.Text(),
-		CustomAnswer:   u.customAnswer,
+		FirstBootMode:  u.firstBootMode.sel, FirstBootOrdering: u.firstBootTiming.sel,
+		FirstBootScript: u.firstBootScript.Text(), FirstBootURL: u.firstBootURL.Text(),
+		FirstBootFile: u.firstBootFileData, FirstBootFileName: u.firstBootFileNameForCollect(),
+		CustomAnswer: u.customAnswer,
 	}
+}
+
+// firstBootFileNameForCollect 脚本文件读入后若编辑框被改过，文件名不再代表内容。
+func (u *ui) firstBootFileNameForCollect() string {
+	if len(u.firstBootFileData) == 0 && u.firstBootLoadedScript != "" &&
+		u.firstBootScript.Text() != u.firstBootLoadedScript {
+		return ""
+	}
+	return u.firstBootFileName
+}
+
+// modalOpen 任一弹窗打开即真模态：主界面不可点、不可聚焦、下拉不穿透。
+func (u *ui) modalOpen() bool { return u.modal != nil || u.advOpen || u.advPanelOpen }
+
+func drainClicks(gtx layout.Context, clicks ...*widget.Clickable) {
+	for _, c := range clicks {
+		for c.Clicked(gtx) {
+		}
+	}
+}
+
+func drainDropdown(gtx layout.Context, d *dropdown) {
+	d.open = false
+	drainClicks(gtx, &d.click, &d.backdrop)
+	for i := range d.opts {
+		drainClicks(gtx, &d.opts[i])
+	}
+}
+
+// blockMainInput 弹窗打开时排空主界面点击（防关弹窗后 stale click
+// 延迟触发）、关闭主界面下拉、清掉主界面编辑框焦点（防键盘穿透）。
+// 标题栏三按钮（最小化/最大化/关闭）弹窗时全部保留可点，
+// 弹窗每帧按窗口尺寸居中自适应，最大化/还原后不错位。
+func (u *ui) blockMainInput(gtx layout.Context) {
+	drainClicks(gtx, &u.browseBtn, &u.startBtn, &u.rebootBtn, &u.customBtn, &u.advBtn,
+		&u.projectLink, &u.updateLink, &u.checkUpdateBtn)
+	for _, d := range []*dropdown{&u.boot, &u.netMode, &u.disk, &u.nic, &u.isoSource, &u.arch, &u.version, &u.mirror} {
+		drainDropdown(gtx, d)
+	}
+	for _, ed := range []*widget.Editor{&u.host, &u.pass, &u.pass2, &u.cidr, &u.gw, &u.dns,
+		&u.diskManual, &u.customURL, &u.localPath} {
+		if gtx.Focused(ed) {
+			gtx.Execute(key.FocusCmd{Tag: nil})
+		}
+	}
+	// 确认弹窗盖在高级/自定义之上时，高级层同样不可点不可聚焦。
+	if u.modal != nil && (u.advOpen || u.advPanelOpen) {
+		drainClicks(gtx, &u.advSave, &u.advCancel, &u.advReset, &u.advDocLink,
+			&u.advExport, &u.advExportAnswer, &u.advClose, &u.advAutopveLink,
+			&u.firstBootFileBtn, &u.firstBootClearBtn)
+		for _, d := range []*dropdown{&u.fetchMode, &u.firstBootMode, &u.firstBootTiming} {
+			drainDropdown(gtx, d)
+		}
+		for _, ed := range []*widget.Editor{&u.advEditor, &u.answerURL, &u.certFP,
+			&u.partitionLabel, &u.firstBootScript, &u.firstBootURL} {
+			if gtx.Focused(ed) {
+				gtx.Execute(key.FocusCmd{Tag: nil})
+			}
+		}
+	}
+}
+
+// modalBackdropView 全窗遮罩：最前面的指针区域，挡住主界面点击/滚动
+// 穿透（只画半透明色不注册区域时，点击会落到主界面控件上）。
+func (u *ui) modalBackdropView(gtx layout.Context) {
+	paint.Fill(gtx.Ops, colBackdrop)
+	sz := gtx.Constraints.Max
+	bg := gtx
+	bg.Constraints.Min = sz
+	bg.Constraints.Max = sz
+	u.modalBackdrop.Layout(bg, func(gtx layout.Context) layout.Dimensions {
+		return layout.Dimensions{Size: sz}
+	})
+}
+
+// currentISOArch 当前界面所选 ISO 的架构：在线下载看架构下拉
+// （自定义链接带 -arm64 时以链接为准）；本地 ISO 先看文件名，
+// 再实际识别文件，识别不了按 x86_64。首次开机二进制校验跟随它。
+func (u *ui) currentISOArch() string {
+	if u.isoSource.sel == 1 {
+		p := strings.Trim(u.localPath.Text(), "\"' ")
+		if a := archFromName(p); a != "" {
+			return a
+		}
+		if p != "" {
+			if _, a, err := validatePVEISO(p); err == nil && a != "" {
+				return a
+			}
+		}
+		return "amd64"
+	}
+	if u.mirror.sel == len(downloadSources) {
+		if a := archFromName(u.customURL.Text()); a != "" {
+			return a
+		}
+	}
+	if u.arch.sel == 1 {
+		return "arm64"
+	}
+	return "amd64"
 }
 
 func (u *ui) layout(gtx layout.Context) layout.Dimensions {
 	th := u.th
-	// 事件
-	if u.browseBtn.Clicked(gtx) {
+	// 事件：弹窗打开时先排空主界面输入，真模态。
+	if u.modalOpen() {
+		u.blockMainInput(gtx)
+	}
+	if !u.modalOpen() && u.browseBtn.Clicked(gtx) {
 		go func() {
 			if p := browseISO(); p != "" {
 				u.localPath.SetText(p)
@@ -1391,7 +1653,7 @@ func (u *ui) layout(gtx layout.Context) layout.Dimensions {
 		u.advErr = ""
 		u.advOpen = true
 	}
-	if u.advOpen {
+	if u.advOpen && u.modal == nil {
 		if u.advDocLink.Clicked(gtx) {
 			if err := openURL("https://pve.proxmox.com/wiki/Automated_Installation"); err != nil {
 				u.advErr = "打开官方文档失败：" + err.Error()
@@ -1422,8 +1684,48 @@ func (u *ui) layout(gtx layout.Context) layout.Dimensions {
 	if u.advBtn.Clicked(gtx) && !u.running && u.modal == nil && !u.advOpen && !u.advPanelOpen {
 		u.advPanelOpen = true
 	}
-	if u.advPanelOpen {
-		if u.advAutopveLink.Clicked(gtx) {
+	if u.advPanelOpen && u.modal == nil {
+		if u.firstBootClearBtn.Clicked(gtx) {
+			u.firstBootFileData, u.firstBootFileName, u.firstBootFileInfo = nil, "", ""
+			u.firstBootLoadedScript = ""
+			u.advPanelErr = ""
+		} else if u.firstBootFileBtn.Clicked(gtx) && !u.running {
+			go func() {
+				path := u.browseFirstBootFile()
+				if path == "" {
+					return
+				}
+				data, err := os.ReadFile(path)
+				if err != nil {
+					u.advPanelErr = "读取文件失败：" + err.Error()
+					win.Invalidate()
+					return
+				}
+				kind, script, errMsg, warn := classifyFirstBootFile(data, u.currentISOArch())
+				if errMsg != "" {
+					u.advPanelErr = "文件不合规：" + errMsg
+					win.Invalidate()
+					return
+				}
+				u.advPanelErr = ""
+				u.firstBootFileName = filepath.Base(path)
+				if kind == "binary" {
+					u.firstBootFileData = data
+					u.firstBootLoadedScript = ""
+					u.firstBootFileInfo = fmt.Sprintf("已选二进制 %s（%s ELF，%.0f KiB），注入后首次开机自动运行。", u.firstBootFileName, archDisplay(u.currentISOArch()), float64(len(data))/1024)
+					if warn != "" {
+						u.firstBootFileInfo += "⚠ " + warn + "。"
+					}
+				} else {
+					u.firstBootFileData = nil
+					u.firstBootScript.SetText(script)
+					u.firstBootLoadedScript = script
+					u.firstBootFileInfo = fmt.Sprintf("已读入脚本 %s（%.0f KiB），可在下面编辑。", u.firstBootFileName, float64(len(data))/1024)
+				}
+				guiLog("首次开机文件已选择: " + u.firstBootFileName)
+				win.Invalidate()
+			}()
+		} else if u.advAutopveLink.Clicked(gtx) {
 			if err := openURL("https://github.com/natankeddem/autopve"); err != nil {
 				u.advPanelErr = "打开 autopve 链接失败：" + err.Error()
 			}
@@ -1446,7 +1748,12 @@ func (u *ui) layout(gtx layout.Context) layout.Dimensions {
 				}
 			}
 			if txt != "" {
-				if errMsg := validateAnswerTOML(txt); errMsg != "" {
+				ecfg := currentConfig(f)
+				ecfg.isoArch = u.currentISOArch()
+				if msg := validateFirstBoot(ecfg); msg != "" && strings.TrimSpace(f.CustomAnswer) == "" {
+					u.advPanelErr = msg
+					txt = ""
+				} else if errMsg := validateAnswerTOML(txt); errMsg != "" {
 					u.advPanelErr = "answer.toml 校验失败：" + errMsg
 				} else {
 					u.advPanelErr = ""
@@ -1468,7 +1775,7 @@ func (u *ui) layout(gtx layout.Context) layout.Dimensions {
 				}
 			}
 		} else if u.advExport.Clicked(gtx) && !u.running {
-			_, warnings, errMsg := prepare(u.collect())
+			_, warnings, errMsg := prepareFor(u.collect(), true)
 			if errMsg != "" {
 				u.advPanelOpen = false
 				u.modal = &modalState{title: "提示", body: errMsg, okText: "知道了"}
@@ -1489,6 +1796,9 @@ func (u *ui) layout(gtx layout.Context) layout.Dimensions {
 					win.Invalidate()
 					guiLog("========== 导出自动安装 ISO ==========")
 					guiLog("answer 获取方式: " + cfg.fetchDesc())
+					if d := cfg.firstBootDesc(); d != "" {
+						guiLog(d)
+					}
 					if cfg.fetchModeOrDefault() == "iso" && strings.TrimSpace(cfg.customAnswer) != "" {
 						guiLog("使用自定义 answer.toml 配置。")
 					}
@@ -1519,7 +1829,7 @@ func (u *ui) layout(gtx layout.Context) layout.Dimensions {
 		}
 	}
 	if u.startBtn.Clicked(gtx) && u.admin && !u.running && u.modal == nil && !u.advOpen && !u.advPanelOpen {
-		summary, warnings, errMsg := prepare(u.collect())
+		summary, warnings, errMsg := prepareFor(u.collect(), false)
 		if errMsg != "" {
 			u.modal = &modalState{title: "提示", body: errMsg, okText: "知道了"}
 		} else {
@@ -1543,7 +1853,7 @@ func (u *ui) layout(gtx layout.Context) layout.Dimensions {
 				}}
 		}
 	}
-	if u.rebootBtn.Clicked(gtx) && u.doneOK && !u.running && u.modal == nil {
+	if u.rebootBtn.Clicked(gtx) && u.doneOK && !u.running && !u.modalOpen() {
 		u.modal = &modalState{title: "立即重启", body: "重启后将临时进入 PVE 自动安装，目标硬盘会被清空。确定重启？",
 			okText: "确定重启", danger: true, onOK: func() { run("shutdown", "/r", "/t", "5") }}
 	}
@@ -1583,17 +1893,36 @@ func (u *ui) layout(gtx layout.Context) layout.Dimensions {
 	if manual {
 		diskBody = rows(diskBody, field(th, "手动盘名", editorField(th, &u.diskManual, "如 sda / nvme0n1 / vda，整盘清空")))
 	}
+	// 架构切换时版本下拉跟着换（arm64 只有 9.2/9.3），行数不变不撑高窗口。
+	if u.versionArch != u.arch.sel {
+		u.versionArch = u.arch.sel
+		arch := "amd64"
+		if u.arch.sel == 1 {
+			arch = "arm64"
+		}
+		items := []string{}
+		for _, v := range pveVersionsForArch(arch) {
+			items = append(items, "PVE "+v)
+		}
+		sel := u.version.sel
+		u.version = newDropdown(items)
+		if sel < len(items) {
+			u.version.sel = sel
+		}
+	}
 	isoRows := []layout.Widget{
 		twoCol(field(th, "来源", dd(th, &u.isoSource)),
 			func(gtx layout.Context) layout.Dimensions {
 				if local {
 					return layout.Dimensions{}
 				}
-				return field(th, "PVE 版本（官方自动安装需 8.2+）", dd(th, &u.version))(gtx)
+				return field(th, "架构", dd(th, &u.arch))(gtx)
 			}),
 	}
 	if !local {
-		isoRows = append(isoRows, field(th, "下载源", dd(th, &u.mirror)))
+		isoRows = append(isoRows, twoCol(
+			field(th, "PVE 版本（官方自动安装需 8.2+）", dd(th, &u.version)),
+			field(th, "下载源", dd(th, &u.mirror))))
 	}
 	if custom {
 		isoRows = append(isoRows, field(th, "自定义下载链接", editorField(th, &u.customURL, "https://.../proxmox-ve_9.2-1.iso")))
@@ -1694,6 +2023,10 @@ func (u *ui) layout(gtx layout.Context) layout.Dimensions {
 	if u.advPanelOpen {
 		u.advPanelView(gtx)
 	}
+	if u.modalOpen() {
+		// 遮罩全屏变灰；标题栏三按钮只叠透明点击区恢复点击，不单独重绘。
+		u.winBtnsOverlay(gtx)
+	}
 	return dims
 }
 
@@ -1735,13 +2068,13 @@ func (u *ui) checkUpdate(manual bool) {
 // bottomBar 窗口最底部栏：左版本号+项目链接，右更新提示/检查更新。
 func (u *ui) bottomBar(gtx layout.Context) layout.Dimensions {
 	th := u.th
-	if u.projectLink.Clicked(gtx) {
+	if !u.modalOpen() && u.projectLink.Clicked(gtx) {
 		openURL(projectURL)
 	}
-	if u.updateLink.Clicked(gtx) && u.updateURL != "" {
+	if !u.modalOpen() && u.updateLink.Clicked(gtx) && u.updateURL != "" {
 		openURL(u.updateURL)
 	}
-	if u.checkUpdateBtn.Clicked(gtx) {
+	if !u.modalOpen() && u.checkUpdateBtn.Clicked(gtx) {
 		go u.checkUpdate(true)
 	}
 	h := gtx.Dp(36)
@@ -1829,16 +2162,44 @@ func (u *ui) titleBar(gtx layout.Context) layout.Dimensions {
 					color.NRGBA{R: 0xB9, G: 0xBF, B: 0xC9, A: 0xFF})),
 			)
 		})),
-		layout.Rigid(func(gtx layout.Context) layout.Dimensions { return u.winBtn(gtx, &u.minBtn, 0, "min") }),
-		layout.Rigid(func(gtx layout.Context) layout.Dimensions { return u.winBtn(gtx, &u.maxBtn, 1, "max") }),
-		layout.Rigid(func(gtx layout.Context) layout.Dimensions { return u.winBtn(gtx, &u.closeBtn, 2, "close") }),
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions { return u.winBtn(gtx, &u.minBtn, 0, "min", false) }),
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions { return u.winBtn(gtx, &u.maxBtn, 1, "max", false) }),
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions { return u.winBtn(gtx, &u.closeBtn, 2, "close", false) }),
+	)
+}
+
+// dimOverBackdrop 颜色被弹窗遮罩压暗后的等效不透明色（遮罩色按 alpha
+// 复合到原色上），弹窗时三按钮图标用它保持变灰可见。
+func dimOverBackdrop(c color.NRGBA) color.NRGBA {
+	a := float32(colBackdrop.A) / 255
+	mix := func(top, under uint8) uint8 {
+		return uint8(float32(top)*a + float32(under)*(1-a) + 0.5)
+	}
+	return color.NRGBA{R: mix(colBackdrop.R, c.R), G: mix(colBackdrop.G, c.G), B: mix(colBackdrop.B, c.B), A: 0xFF}
+}
+
+// winBtnsOverlay 弹窗打开时在遮罩之上恢复右上角三按钮的点击：
+// 遮罩全屏变灰（包括标题栏整条和下面的橙线），不单独重绘三按钮
+// 的底色/橙线，只叠透明点击区 + 变灰图标，hover 时才亮。
+// 最小化/最大化/关闭全部保留可点，弹窗居中跟随窗口大小自适应。
+// 位置与标题栏原位一致，hover 轮询矩形不变。
+func (u *ui) winBtnsOverlay(gtx layout.Context) {
+	h, btnW := gtx.Dp(60), gtx.Dp(46)
+	w := gtx.Constraints.Max.X
+	defer op.Offset(image.Pt(w-btnW*3, 0)).Push(gtx.Ops).Pop()
+	gtx.Constraints.Min = image.Pt(btnW*3, h)
+	gtx.Constraints.Max = image.Pt(btnW*3, h)
+	layout.Flex{Axis: layout.Horizontal}.Layout(gtx,
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions { return u.winBtn(gtx, &u.minBtn, 0, "min", true) }),
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions { return u.winBtn(gtx, &u.maxBtn, 1, "max", true) }),
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions { return u.winBtn(gtx, &u.closeBtn, 2, "close", true) }),
 	)
 }
 
 // winBtn 标题栏窗口按钮：46x60（高度跟随标题栏），hover 高亮，关闭 hover 红底，线条图标。
 // hover 以光标轮询结果为准（见 startHoverPoll），不用 btn.Hovered()，
 // 否则鼠标滑进拖动区/窗口外后高亮不恢复。
-func (u *ui) winBtn(gtx layout.Context, btn *widget.Clickable, idx int, kind string) layout.Dimensions {
+func (u *ui) winBtn(gtx layout.Context, btn *widget.Clickable, idx int, kind string, dimmed bool) layout.Dimensions {
 	sz := image.Pt(gtx.Dp(46), gtx.Dp(60))
 	gtx.Constraints.Min = sz
 	gtx.Constraints.Max = sz
@@ -1857,10 +2218,14 @@ func (u *ui) winBtn(gtx layout.Context, btn *widget.Clickable, idx int, kind str
 					bg = color.NRGBA{R: 0xC4, G: 0x2B, B: 0x1C, A: 0xFF}
 				}
 			}
-			paint.FillShape(gtx.Ops, bg, clip.Rect{Max: sz}.Op())
+			// hover/按下底色只到标题栏底部橙线（3dp）上方，不盖橙线。
+			paint.FillShape(gtx.Ops, bg, clip.Rect{Max: image.Pt(sz.X, sz.Y-gtx.Dp(3))}.Op())
 		}
 		fg := color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0xFF}
-		cx, cy := sz.X/2, sz.Y/2
+		if dimmed && !hovered {
+			fg = dimOverBackdrop(fg) // 弹窗时图标随遮罩变灰，hover 恢复白色
+		}
+		cx, cy := sz.X/2, (sz.Y-gtx.Dp(3))/2
 		d := gtx.Dp(5) // 图标半边长
 		line := func(x1, y1, x2, y2 int) {
 			var p clip.Path
@@ -1949,14 +2314,25 @@ func (u *ui) logView(gtx layout.Context) layout.Dimensions {
 	})
 }
 
+// modalCenter 弹窗在标题栏下方区域居中：顶部留出标题栏 60dp + 12dp
+// 间隔，弹窗顶边和右上角 × 不会钻到标题栏三按钮重绘层底下被盖住
+// （全窗居中时高弹窗顶边约在 24dp 处，× 只露半个）；底部/左右各留
+// 12dp。弹窗内算 maxW/maxH 时 gtx.Constraints 已是扣除边距后的可用区。
+func modalCenter(gtx layout.Context, w layout.Widget) layout.Dimensions {
+	return layout.Inset{Top: 72, Bottom: 12, Left: 12, Right: 12}.Layout(gtx,
+		func(gtx layout.Context) layout.Dimensions {
+			return layout.Center.Layout(gtx, w)
+		})
+}
+
 func (u *ui) modalView(gtx layout.Context) {
 	th := u.th
 	m := u.modal
-	paint.Fill(gtx.Ops, color.NRGBA{R: 0x14, G: 0x16, B: 0x1B, A: 0x8C})
-	layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+	u.modalBackdropView(gtx)
+	modalCenter(gtx, func(gtx layout.Context) layout.Dimensions {
 		maxW := gtx.Dp(520)
 		if gtx.Constraints.Max.X < maxW {
-			maxW = gtx.Constraints.Max.X - gtx.Dp(24)
+			maxW = gtx.Constraints.Max.X
 		}
 		gtx.Constraints.Min.X = maxW
 		gtx.Constraints.Max.X = maxW
@@ -1996,15 +2372,15 @@ func (u *ui) modalView(gtx layout.Context) {
 // advView 自定义配置编辑弹窗：显示当前 answer.toml 全文，可编辑。
 func (u *ui) advView(gtx layout.Context) {
 	th := u.th
-	paint.Fill(gtx.Ops, color.NRGBA{R: 0x14, G: 0x16, B: 0x1B, A: 0x8C})
-	layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+	u.modalBackdropView(gtx)
+	modalCenter(gtx, func(gtx layout.Context) layout.Dimensions {
 		maxW := gtx.Dp(680)
 		if gtx.Constraints.Max.X < maxW {
-			maxW = gtx.Constraints.Max.X - gtx.Dp(24)
+			maxW = gtx.Constraints.Max.X
 		}
 		maxH := gtx.Dp(620)
 		if gtx.Constraints.Max.Y < maxH {
-			maxH = gtx.Constraints.Max.Y - gtx.Dp(24)
+			maxH = gtx.Constraints.Max.Y
 		}
 		gtx.Constraints.Min.X = maxW
 		gtx.Constraints.Max.X = maxW
@@ -2065,19 +2441,23 @@ func (u *ui) advView(gtx layout.Context) {
 // 导出自动安装 ISO、导出 answer.toml。
 func (u *ui) advPanelView(gtx layout.Context) {
 	th := u.th
-	paint.Fill(gtx.Ops, color.NRGBA{R: 0x14, G: 0x16, B: 0x1B, A: 0x8C})
-	layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-		maxW := gtx.Dp(600)
+	u.modalBackdropView(gtx)
+	modalCenter(gtx, func(gtx layout.Context) layout.Dimensions {
+		maxW := gtx.Dp(680) // 与自定义配置弹窗宽度一致
 		if gtx.Constraints.Max.X < maxW {
-			maxW = gtx.Constraints.Max.X - gtx.Dp(24)
+			maxW = gtx.Constraints.Max.X
 		}
-		maxH := gtx.Dp(700)
+		// 高度随内容收紧：只设上限不设下限，内容少时弹窗跟着变矮，
+		// 不留大片空白；内容多时到上限内部滚动。窗口最大化/还原时
+		// 每帧按新尺寸居中，不错位。上限即 modalCenter 扣除标题栏
+		// 等边距后的可用高，顶边最低也在标题栏下方 12dp。
+		maxH := gtx.Dp(880)
 		if gtx.Constraints.Max.Y < maxH {
-			maxH = gtx.Constraints.Max.Y - gtx.Dp(24)
+			maxH = gtx.Constraints.Max.Y
 		}
 		gtx.Constraints.Min.X = maxW
 		gtx.Constraints.Max.X = maxW
-		gtx.Constraints.Min.Y = maxH
+		gtx.Constraints.Min.Y = 0
 		gtx.Constraints.Max.Y = maxH
 		return box(gtx, colCard, color.NRGBA{}, func(gtx layout.Context) layout.Dimensions {
 			return layout.Inset{Top: 16, Bottom: 16, Left: 20, Right: 20}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
@@ -2110,9 +2490,108 @@ func (u *ui) advPanelView(gtx layout.Context) {
 						labelMulti(th, 12, "answer.toml 直接注入 ISO，本机安装和导出 ISO 都用界面选项（或自定义配置）生成的那份。", colMuted),
 					)
 				}
+				// 首次开机脚本条件字段
+				fbRows := []layout.Widget{
+					twoCol(field(th, "方式（官方 [first-boot]，需 PVE 8.3+）", dd(th, &u.firstBootMode)),
+						field(th, "执行时机", dd(th, &u.firstBootTiming))),
+				}
+				switch u.firstBootMode.sel {
+				case 1: // 粘贴/选择文件
+					fbRows = append(fbRows,
+						// 「选择文件」与「脚本内容」标签同一行右侧，紧贴编辑框，
+						// 不再单独一行靠左、与编辑框隔大间隔。
+						func(gtx layout.Context) layout.Dimensions {
+							return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+										layout.Flexed(1, label(th, 12, "脚本内容（最大 1 MiB）", colMuted)),
+										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+											if u.firstBootFileName == "" {
+												return layout.Dimensions{}
+											}
+											return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+												layout.Rigid(btn(th, &u.firstBootClearBtn, "清除文件", colCard, colText, 26, 10)),
+												layout.Rigid(layout.Spacer{Width: 8}.Layout),
+											)
+										}),
+										layout.Rigid(btn(th, &u.firstBootFileBtn, "选择脚本/二进制文件…", colCard, colText, 26, 12)),
+									)
+								}),
+								layout.Rigid(layout.Spacer{Height: 4}.Layout),
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									if len(u.firstBootFileData) > 0 {
+										gtx = gtx.Disabled() // 已选二进制，编辑框不生效
+									}
+									gtx.Constraints.Min.Y = gtx.Dp(120)
+									gtx.Constraints.Max.Y = gtx.Dp(120)
+									return box(gtx, color.NRGBA{R: 0xF7, G: 0xF8, B: 0xFA, A: 0xFF}, colBorder, func(gtx layout.Context) layout.Dimensions {
+										return layout.Inset{Top: 8, Bottom: 8, Left: 10, Right: 10}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+											e := material.Editor(th, &u.firstBootScript, "#!/bin/sh\n# 首次开机执行，如换源、装软件、改配置")
+											e.Color = colText
+											e.HintColor = colMuted
+											e.TextSize = 12
+											e.LineHeight = 17
+											e.LineHeightScale = 1
+											return e.Layout(gtx)
+										})
+									})
+								}),
+							)
+						},
+					)
+					if u.firstBootFileInfo != "" {
+						fbRows = append(fbRows, labelMulti(th, 12, u.firstBootFileInfo, colMuted))
+					}
+					fbRows = append(fbRows,
+						labelMulti(th, 12, "装完首次开机自动执行一次。支持粘贴、选 .sh 或二进制文件（≤1 MiB，二进制须与 ISO 同架构）。", colMuted),
+					)
+				case 2: // URL
+					fbRows = append(fbRows,
+						field(th, "脚本 URL（首次开机时下载执行，最大 1 MiB）",
+							editorField(th, &u.firstBootURL, "http://192.168.1.10:8080/first-boot.sh")),
+						labelMulti(th, 12, "装完首次开机下载执行一次（脚本或与 ISO 同架构的二进制，≤1 MiB）。", colMuted),
+					)
+				default:
+					fbRows = append(fbRows,
+						labelMulti(th, 12, "不启用。", colMuted),
+					)
+				}
+				// 标题行固定在弹窗顶部，不随内容滚动：左「高级」，右 × 关闭。
+				titleRow := func(gtx layout.Context) layout.Dimensions {
+					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+						layout.Flexed(1, label(th, 15, "高级", colText)),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							sz := image.Pt(gtx.Dp(28), gtx.Dp(28))
+							gtx.Constraints.Min = sz
+							gtx.Constraints.Max = sz
+							return u.advClose.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+								pointer.CursorPointer.Add(gtx.Ops)
+								fg := colMuted
+								if u.advClose.Hovered() {
+									bg := color.NRGBA{R: 0xF0, G: 0xF2, B: 0xF5, A: 0xFF}
+									if u.advClose.Pressed() {
+										bg = color.NRGBA{R: 0xE2, G: 0xE6, B: 0xEC, A: 0xFF}
+									}
+									r := clip.RRect{Rect: image.Rectangle{Max: sz}, NE: 6, NW: 6, SE: 6, SW: 6}
+									paint.FillShape(gtx.Ops, bg, r.Op(gtx.Ops))
+									fg = colText
+								}
+								cx, cy, d := sz.X/2, sz.Y/2, gtx.Dp(5)
+								for _, seg := range [][4]int{{cx - d, cy - d, cx + d, cy + d}, {cx + d, cy - d, cx - d, cy + d}} {
+									var path clip.Path
+									path.Begin(gtx.Ops)
+									path.MoveTo(f32Pt(seg[0], seg[1]))
+									path.LineTo(f32Pt(seg[2], seg[3]))
+									paint.FillShape(gtx.Ops, fg, clip.Stroke{Path: path.End(), Width: float32(gtx.Dp(1)) + 0.5}.Op())
+								}
+								return layout.Dimensions{Size: sz}
+							})
+						}),
+					)
+				}
 				sections := []layout.Widget{
-					label(th, 15, "高级", colText),
 					card(th, "answer 获取方式", rows(fetchRows...)),
+					card(th, "首次开机脚本", rows(fbRows...)),
 					card(th, "导出", rows(
 						labelMulti(th, 12, "导出自动安装 ISO：按上面的获取方式生成 ISO 保存到自选位置，不改引导、不重启。刻 U 盘启动后 10 秒自动进入无人值守安装。ISO 来源同主界面（本地/在线下载）。", colMuted),
 						func(gtx layout.Context) layout.Dimensions {
@@ -2143,19 +2622,20 @@ func (u *ui) advPanelView(gtx layout.Context) {
 				if u.advPanelErr != "" {
 					sections = append(sections, labelMulti(th, 12, u.advPanelErr, colRed))
 				}
-				sections = append(sections, func(gtx layout.Context) layout.Dimensions {
-					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-						layout.Flexed(1, flexSpacer),
-						layout.Rigid(btn(th, &u.advClose, "关闭", colCard, colText, 36, 18)),
-					)
-				})
-				return u.advPanelList.Layout(gtx, len(sections), func(gtx layout.Context, i int) layout.Dimensions {
-					w := sections[i]
-					if i > 0 {
-						return layout.Inset{Top: 12}.Layout(gtx, w)
-					}
-					return w(gtx)
-				})
+				// 标题行在滚动列表之外固定，内容滚动时「高级」和 × 始终可见。
+				return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+					layout.Rigid(titleRow),
+					layout.Rigid(layout.Spacer{Height: 12}.Layout),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return u.advPanelList.Layout(gtx, len(sections), func(gtx layout.Context, i int) layout.Dimensions {
+							w := sections[i]
+							if i > 0 {
+								return layout.Inset{Top: 12}.Layout(gtx, w)
+							}
+							return w(gtx)
+						})
+					}),
+				)
 			})
 		})
 	})

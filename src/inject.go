@@ -82,6 +82,7 @@ func injectFiles(src, dst string, files map[string][]byte) error {
 	rrNames := map[string]string{
 		"ANSWER.TOML;1":  "answer.toml",
 		"AUTO_INS.TOM;1": "auto-installer-mode.toml",
+		"PROXMOX_FB;1":   "proxmox-first-boot",
 	}
 	for _, pf := range placedFiles {
 		rr := rrNames[pf.name]
