@@ -1,0 +1,73 @@
+name: Release (Rust preview)
+
+# 推送 v*-rust 标签（如 v1.1.4-rust）自动测试、交叉编译并发布预览版（prerelease）。
+# 与 Go 版正式版分开：不覆盖 v1.1.4，/releases/latest 仍指向 Go 正式版。
+on:
+  push:
+    tags:
+      - "v*-rust"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (windows-gnu target)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+
+      - name: Install llvm-mingw
+        run: |
+          curl -fsSL -o /tmp/llvm-mingw.tar.xz \
+            https://github.com/mstorsjo/llvm-mingw/releases/download/20251216/llvm-mingw-20251216-ucrt-ubuntu-22.04-x86_64.tar.xz
+          mkdir -p "$HOME/toolchains"
+          tar -xJf /tmp/llvm-mingw.tar.xz -C "$HOME/toolchains"
+          echo "$HOME/toolchains/llvm-mingw-20251216-ucrt-ubuntu-22.04-x86_64/bin" >> "$GITHUB_PATH"
+
+      - name: Test
+        run: cargo test --release
+
+      - name: Build exe (version from tag)
+        env:
+          PVE_VERSION: ${{ github.ref_name }}
+        run: |
+          # llvm-mingw 无 libgcc/libgcc_eh，用 libunwind 顶替（同本地 .cargo/gcc-shim）
+          mkdir -p .cargo/gcc-shim
+          ln -sf "$HOME/toolchains/llvm-mingw-20251216-ucrt-ubuntu-22.04-x86_64/x86_64-w64-mingw32/lib/libunwind.a" .cargo/gcc-shim/libgcc.a
+          ln -sf "$HOME/toolchains/llvm-mingw-20251216-ucrt-ubuntu-22.04-x86_64/x86_64-w64-mingw32/lib/libunwind.a" .cargo/gcc-shim/libgcc_eh.a
+          cat > .cargo/config.toml <<'CFG'
+          [target.x86_64-pc-windows-gnu]
+          linker = "x86_64-w64-mingw32-gcc"
+          rustflags = ["-L", "native=.cargo/gcc-shim"]
+          CFG
+          cargo build --release --target x86_64-pc-windows-gnu
+          cp target/x86_64-pc-windows-gnu/release/pve-installer.exe \
+             "pve-installer-${{ github.ref_name }}-windows-amd64.exe"
+
+      - name: SHA256
+        run: |
+          exe="pve-installer-${{ github.ref_name }}-windows-amd64.exe"
+          sha256sum "$exe" | tee "$exe.sha256"
+
+      - name: Publish prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${{ github.ref_name }}"
+          exe="pve-installer-$tag-windows-amd64.exe"
+          notes="Rust 重构预览版，版本号对齐 Go 版 ${tag%-rust}，界面与功能按 Go 版对齐。
+          预览阶段：功能尚未完整真机测试，不要拿主力机验证安装流程；正式使用请用 Go 版最新正式版。
+          Windows 一键重装 Proxmox VE：双击 exe（管理员运行），填选项，重启自动安装官方 PVE ISO。
+          支持 UEFI/BIOS、选盘选网卡、本地/在线 ISO（在线下载自动校验官方 SHA256）。
+          只支持 PVE 8.2+ 原版 ISO，UEFI 需关闭 Secure Boot。会清空目标硬盘，先备份。"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "$exe" "$exe.sha256" --clobber
+          else
+            gh release create "$tag" "$exe" "$exe.sha256" \
+              --title "$tag（Rust 预览版）" --notes "$notes" --prerelease
+          fi

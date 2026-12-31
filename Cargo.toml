@@ -1,0 +1,47 @@
+[package]
+name = "pve-installer"
+version = "1.1.4"
+edition = "2021"
+description = "Windows 一键重装 Proxmox VE（Rust 重构试验版）"
+
+[dependencies]
+# GUI：egui/eframe + glow（OpenGL）渲染器。不用 wgpu（体积大）、
+# 不用 Slint（声明式表单/弹窗/日志滚动不如 immediate mode 顺手，
+# 且自定义无边框标题栏拖动在 egui/winit 里有现成 ViewportCommand）。
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
+rfd = "0.18"
+sha2 = "0.11"
+# 纯 Rust zstd 解压（只需解压内嵌 GRUB / initrd），避免 zstd C 库交叉编译
+ruzstd = "0.9"
+flate2 = { version = "1.2", default-features = false, features = ["rust_backend"] }
+serde_json = "1.0"
+# Windows 用系统 Schannel（native-tls），不打包 rustls/aws-lc C 库，
+# 体积小且交叉编译不需要 mingw C 编译器；Linux 开发机用 rustls。
+
+[target.'cfg(not(windows))'.dependencies.ureq]
+version = "3.6"
+default-features = false
+features = ["rustls", "json"]
+
+[target.'cfg(windows)'.dependencies]
+ureq = { version = "3.6", default-features = false, features = ["native-tls", "json"] }
+windows = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_SystemInformation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_HiDpi",
+] }
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "abort"
