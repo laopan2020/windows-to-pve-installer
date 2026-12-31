@@ -55,7 +55,7 @@ func zstdDecompress(data []byte) []byte {
 
 const workDir = `C:\pve-install`
 
-// version 由编译时 ldflags -X main.version=v1.1.1 注入，本地编译默认 dev。
+// version 由编译时 ldflags -X main.version=v1.1.2 注入，本地编译默认 dev。
 var version = "dev"
 
 const projectURL = "https://github.com/laopan2020/windows-to-pve-installer"
@@ -180,6 +180,13 @@ func fatal(format string, a ...any) { panic(fatalError{fmt.Sprintf(format, a...)
 
 func run(name string, args ...string) (string, error) {
 	cmd := exec.Command(name, args...)
+	// 本工具是 GUI 子系统、无控制台：不加 CREATE_NO_WINDOW 时，
+	// fltmc/bcdedit 等控制台子进程会先闪现一个控制台窗口（Win11 明显，
+	// 启动时 isAdmin() 调 fltmc 就闪）。HideWindow + CREATE_NO_WINDOW 双保险。
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: 0x08000000, // CREATE_NO_WINDOW
+	}
 	out, err := cmd.CombinedOutput()
 	return string(out), err
 }
