@@ -14,10 +14,12 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"gioui.org/app"
@@ -122,6 +124,225 @@ func setWindowIcon(hwnd uintptr) {
 			post.Call(hwnd, wmSetIcon, 1 /*ICON_BIG*/, big)
 		}
 	}()
+}
+
+// ---- 窗口大小自适应屏幕 ----
+// 期望高度按默认状态全部内容实测算（2026-12-31 Win11 截图逐卡量）：
+// 标题栏 60 + 基本设置 177 + 网络 115 + 硬件 115 + ISO 来源 174
+// + 按钮行 50 + 日志 234 + 底部栏 36 = 961。注意标签实际高度是
+// 字体 ascent+descent（12sp 雅黑约 17dp），不是字号本身，按字号
+// 名义值算会少约 50dp（v1.1.3 的 928 就差 33dp 要往下滑）。
+// v1.1.8 还原 v1.1.7 的全面收紧（日志框、卡片内边距、区块间距
+// 全部恢复原值），只缩小最下面的间隔：日志卡底部留白 18->4
+// （-14），内容约 947，期望取 948，只留 1dp 余量。屏幕工作区够大就完整显示不滚动；
+// 工作区放不下时窗口宽/高直接贴合工作区（高度与桌面工作区对齐，
+// 不超出屏幕、不被任务栏遮住），内容靠已有的整页 List 滚动，
+// 底部按钮和日志都能滚到。展开静态 IP/手动盘名等额外行后内容变高，
+// 同样滚动。不设 app.MaxSize：Gio 在 Windows 下设了 MaxSize 会禁用
+// 最大化按钮。
+const (
+	desiredWinW = 760
+	desiredWinH = 948
+	minWinW     = 520
+	minWinH     = 480
+)
+
+type winRect struct{ Left, Top, Right, Bottom int32 }
+type winPoint struct{ X, Y int32 }
+
+// setPerMonitorV2 把当前线程设为 Per-Monitor V2 DPI 感知（与 Gio
+// 窗口线程一致），这样工作区/光标等坐标都是物理像素，不被系统按
+// 主屏缩放虚拟化。调用方需先 LockOSThread 且不要 Unlock（线程随
+// 协程结束销毁），避免污染线程池里其它协程的 DPI 上下文。
+func setPerMonitorV2(user32 *syscall.LazyDLL) {
+	proc := user32.NewProc("SetThreadDpiAwarenessContext")
+	if proc.Find() == nil {
+		proc.Call(^uintptr(3)) // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
+	}
+}
+
+func windowDPI(user32 *syscall.LazyDLL, hwnd uintptr) int {
+	// GetDpiForWindow 是 Win10+；老系统退回系统 DPI，再退回 96。
+	if hwnd != 0 {
+		if proc := user32.NewProc("GetDpiForWindow"); proc.Find() == nil {
+			if dpi, _, _ := proc.Call(hwnd); dpi > 0 {
+				return int(dpi)
+			}
+		}
+	}
+	if proc := user32.NewProc("GetDpiForSystem"); proc.Find() == nil {
+		if dpi, _, _ := proc.Call(); dpi > 0 {
+			return int(dpi)
+		}
+	}
+	return 96
+}
+
+// primaryWorkAreaDP 返回主屏工作区（去掉任务栏）的 dp 尺寸。
+func primaryWorkAreaDP() (int, int, bool) {
+	type result struct {
+		w, h int
+		ok   bool
+	}
+	ch := make(chan result, 1)
+	go func() {
+		runtime.LockOSThread() // 不 Unlock，见 setPerMonitorV2 注释
+		user32 := syscall.NewLazyDLL("user32.dll")
+		setPerMonitorV2(user32)
+		var r winRect
+		// SPI_GETWORKAREA = 0x0030
+		ret, _, _ := user32.NewProc("SystemParametersInfoW").Call(
+			0x0030, 0, uintptr(unsafe.Pointer(&r)), 0)
+		if ret == 0 || r.Right <= r.Left || r.Bottom <= r.Top {
+			ch <- result{}
+			return
+		}
+		dpi := windowDPI(user32, 0)
+		ch <- result{
+			w:  int(r.Right-r.Left) * 96 / dpi,
+			h:  int(r.Bottom-r.Top) * 96 / dpi,
+			ok: true,
+		}
+	}()
+	r := <-ch
+	return r.w, r.h, r.ok
+}
+
+// initialWindowSize 算启动窗口 dp 尺寸：期望尺寸不超过主屏工作区，
+// 最小尺寸同样不超过工作区（小屏/高缩放下 MinSize 太大也会把窗口
+// 顶出屏幕）。窗口实际落点屏幕不同时，fitWindowToWorkArea 再修正。
+func initialWindowSize() (w, h, minW, minH int) {
+	w, h, minW, minH = desiredWinW, desiredWinH, minWinW, minWinH
+	if ww, wh, ok := primaryWorkAreaDP(); ok {
+		if w > ww {
+			w = ww
+		}
+		if h > wh {
+			h = wh
+		}
+		if minW > ww {
+			minW = ww
+		}
+		if minH > wh {
+			minH = wh
+		}
+	}
+	return
+}
+
+// fitWindowToWorkArea 窗口建好后按它所在显示器的工作区精确定位：
+// 期望尺寸放得下就居中完整显示；放不下宽/高贴合工作区（小屏时
+// 窗口高度与桌面工作区上下对齐）。用 SWP_ASYNCWINDOWPOS 异步投递，
+// 不在 Gio 事件协程里同步等主线程，避免重蹈图标卡死覆辙。
+func fitWindowToWorkArea(hwnd uintptr) {
+	if hwnd == 0 {
+		return
+	}
+	go func() {
+		runtime.LockOSThread() // 不 Unlock，见 setPerMonitorV2 注释
+		user32 := syscall.NewLazyDLL("user32.dll")
+		setPerMonitorV2(user32)
+		// MONITOR_DEFAULTTONEAREST = 2
+		mon, _, _ := user32.NewProc("MonitorFromWindow").Call(hwnd, 2)
+		if mon == 0 {
+			return
+		}
+		var mi struct {
+			CbSize  uint32
+			Monitor winRect
+			Work    winRect
+			Flags   uint32
+		}
+		mi.CbSize = uint32(unsafe.Sizeof(mi))
+		ret, _, _ := user32.NewProc("GetMonitorInfoW").Call(mon, uintptr(unsafe.Pointer(&mi)))
+		if ret == 0 {
+			return
+		}
+		workW := int(mi.Work.Right - mi.Work.Left)
+		workH := int(mi.Work.Bottom - mi.Work.Top)
+		if workW <= 0 || workH <= 0 {
+			return
+		}
+		dpi := windowDPI(user32, hwnd)
+		width := desiredWinW * dpi / 96
+		height := desiredWinH * dpi / 96
+		if width > workW {
+			width = workW
+		}
+		if height > workH {
+			height = workH
+		}
+		x := int(mi.Work.Left) + (workW-width)/2
+		y := int(mi.Work.Top) + (workH-height)/2
+		// SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
+		user32.NewProc("SetWindowPos").Call(hwnd, 0,
+			uintptr(x), uintptr(y), uintptr(width), uintptr(height),
+			0x0004|0x0010|0x4000)
+	}()
+}
+
+// ---- 标题栏按钮 hover ----
+// 不能只靠 widget.Clickable.Hovered()：鼠标从按钮滑进标题栏拖动区
+// （HTCAPTION）、缩放边框或窗口外时，Windows 不再给客户区发
+// WM_POINTERUPDATE，Gio 收不到 Move/Leave，hover 状态就卡在高亮
+// 不恢复。这里自己轮询光标物理位置与按钮矩形比对，滑出立刻恢复。
+// 轮询 50ms 一次、只在状态变化时重绘，开销可忽略。
+func (u *ui) startHoverPoll(hwnd uintptr) {
+	if hwnd == 0 {
+		return
+	}
+	u.winMu.Lock()
+	u.hwnd = hwnd
+	if u.hoverPollStarted {
+		u.winMu.Unlock()
+		return
+	}
+	u.hoverPollStarted = true
+	u.winMu.Unlock()
+	go u.hoverPollLoop()
+}
+
+func (u *ui) hoverPollLoop() {
+	runtime.LockOSThread() // 不 Unlock，见 setPerMonitorV2 注释
+	user32 := syscall.NewLazyDLL("user32.dll")
+	setPerMonitorV2(user32)
+	getCursorPos := user32.NewProc("GetCursorPos")
+	clientToScreen := user32.NewProc("ClientToScreen")
+	isIconic := user32.NewProc("IsIconic")
+	isVisible := user32.NewProc("IsWindowVisible")
+	for range time.Tick(50 * time.Millisecond) {
+		u.winMu.Lock()
+		hwnd, rects, cur := u.hwnd, u.winBtnRects, u.winHover
+		u.winMu.Unlock()
+		idx := -1
+		if hwnd != 0 {
+			vis, _, _ := isVisible.Call(hwnd)
+			iconic, _, _ := isIconic.Call(hwnd)
+			if vis != 0 && iconic == 0 {
+				var pt winPoint
+				if ret, _, _ := getCursorPos.Call(uintptr(unsafe.Pointer(&pt))); ret != 0 {
+					origin := winPoint{}
+					if ret, _, _ := clientToScreen.Call(hwnd, uintptr(unsafe.Pointer(&origin))); ret != 0 {
+						cx, cy := int(pt.X-origin.X), int(pt.Y-origin.Y)
+						for i, r := range rects {
+							if cx >= r.Min.X && cx < r.Max.X && cy >= r.Min.Y && cy < r.Max.Y {
+								idx = i
+								break
+							}
+						}
+					}
+				}
+			}
+		}
+		if idx != cur {
+			u.winMu.Lock()
+			u.winHover = idx
+			u.winMu.Unlock()
+			if win != nil {
+				win.Invalidate()
+			}
+		}
+	}
 }
 
 func f32Pt(x, y int) f32.Point { return f32.Pt(float32(x), float32(y)) }
@@ -668,15 +889,30 @@ func (d *dropdown) layout(gtx layout.Context, th *material.Theme) layout.Dimensi
 							return l.Layout(gtx)
 						}),
 						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							arrow := "▾"
-							if d.open {
-								arrow = "▴"
+							// 矢量三角箭头（字体 ▾ 11sp 太小，2026-12-31 用户反馈）：
+							// 占位 16x10dp，三角 9x5.5dp 居中（12x7 太大，用户反馈取中间值），尺寸恒定、悬停不变形，
+							// 仅颜色加深；展开时翻转朝上。
+							w, h := gtx.Dp(16), gtx.Dp(10)
+							tw, th2 := gtx.Dp(9), gtx.Dp(5.5)
+							x0, y0 := (w-tw)/2, (h-th2)/2
+							col := colMuted
+							if d.open || d.click.Hovered() {
+								col = colText
 							}
-							l := material.Label(th, 11, arrow)
-							l.Color = colMuted
-							l.LineHeight = 11
-							l.LineHeightScale = 1
-							return l.Layout(gtx)
+							var path clip.Path
+							path.Begin(gtx.Ops)
+							if d.open {
+								path.MoveTo(f32Pt(x0, y0+th2))
+								path.LineTo(f32Pt(x0+tw, y0+th2))
+								path.LineTo(f32Pt(x0+tw/2, y0))
+							} else {
+								path.MoveTo(f32Pt(x0, y0))
+								path.LineTo(f32Pt(x0+tw, y0))
+								path.LineTo(f32Pt(x0+tw/2, y0+th2))
+							}
+							path.Close()
+							paint.FillShape(gtx.Ops, col, clip.Outline{Path: path.End()}.Op())
+							return layout.Dimensions{Size: image.Pt(w, h)}
 						}),
 					)
 				})
@@ -985,6 +1221,11 @@ type ui struct {
 	advErr                         string
 	customAnswer                   string
 	minBtn, maxBtn, closeBtn       widget.Clickable
+	hwnd                           uintptr
+	winHover                       int // 标题栏按钮 hover 下标，-1 无
+	winBtnRects                    [3]image.Rectangle
+	winMu                          sync.Mutex
+	hoverPollStarted               bool
 	projectLink, updateLink        widget.Clickable
 	checkUpdateBtn                 widget.Clickable
 	updateTag, updateURL           string // 有新版时非空
@@ -1049,7 +1290,7 @@ func main() {
 		verItems = append(verItems, "PVE "+v)
 	}
 
-	u := &ui{th: loadTheme(), admin: isAdmin()}
+	u := &ui{th: loadTheme(), admin: isAdmin(), winHover: -1}
 	debug.FreeOSMemory() // 字体解析的临时分配立即还给系统，工作集不虚高
 	u.boot = newDropdown([]string{"自动检测：" + det, "强制 UEFI", "强制 BIOS/Legacy"})
 	u.netMode = newDropdown([]string{"DHCP 自动", "静态 IP"})
@@ -1089,17 +1330,20 @@ func main() {
 	}
 
 	go u.checkUpdate(false) // 启动后台查新版，失败静默
+	winW, winH, minW, minH := initialWindowSize()
 	go func() {
 		win = new(app.Window)
 		win.Option(app.Title("Proxmox VE 一键安装工具"),
 			app.Decorated(false),
-			app.Size(unit.Dp(760), unit.Dp(840)),
-			app.MinSize(unit.Dp(520), unit.Dp(480)))
+			app.Size(unit.Dp(winW), unit.Dp(winH)),
+			app.MinSize(unit.Dp(minW), unit.Dp(minH)))
 		var ops op.Ops
 		for {
 			switch e := win.Event().(type) {
 			case app.Win32ViewEvent:
 				setWindowIcon(e.HWND)
+				fitWindowToWorkArea(e.HWND)
+				u.startHoverPoll(e.HWND)
 			case app.DestroyEvent:
 				os.Exit(0)
 			case app.ConfigEvent:
@@ -1427,7 +1671,7 @@ func (u *ui) layout(gtx layout.Context) layout.Dimensions {
 			})
 		},
 		func(gtx layout.Context) layout.Dimensions {
-			return layout.Inset{Top: 12, Bottom: 18, Left: 16, Right: 16}.Layout(gtx, card(th, "日志", u.logView))
+			return layout.Inset{Top: 12, Bottom: 4, Left: 16, Right: 16}.Layout(gtx, card(th, "日志", u.logView))
 		},
 	}
 
@@ -1554,6 +1798,13 @@ func (u *ui) titleBar(gtx layout.Context) layout.Dimensions {
 	// 背景 + 橙线
 	paint.FillShape(gtx.Ops, colDark, clip.Rect{Max: image.Pt(w, h)}.Op())
 	paint.FillShape(gtx.Ops, colOrange, clip.Rect{Min: image.Pt(0, h-gtx.Dp(3)), Max: image.Pt(w, h)}.Op())
+	// 记录三个按钮的客户区像素矩形，供 hover 轮询比对光标位置。
+	u.winMu.Lock()
+	for i := 0; i < 3; i++ {
+		x := w - btnW*(3-i)
+		u.winBtnRects[i] = image.Rect(x, 0, x+btnW, h)
+	}
+	u.winMu.Unlock()
 	// 拖动区：标题栏除右侧三个按钮外的区域
 	func() {
 		defer clip.Rect{Max: image.Pt(w-btnW*3, h)}.Push(gtx.Ops).Pop()
@@ -1578,22 +1829,33 @@ func (u *ui) titleBar(gtx layout.Context) layout.Dimensions {
 					color.NRGBA{R: 0xB9, G: 0xBF, B: 0xC9, A: 0xFF})),
 			)
 		})),
-		layout.Rigid(func(gtx layout.Context) layout.Dimensions { return u.winBtn(gtx, &u.minBtn, "min") }),
-		layout.Rigid(func(gtx layout.Context) layout.Dimensions { return u.winBtn(gtx, &u.maxBtn, "max") }),
-		layout.Rigid(func(gtx layout.Context) layout.Dimensions { return u.winBtn(gtx, &u.closeBtn, "close") }),
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions { return u.winBtn(gtx, &u.minBtn, 0, "min") }),
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions { return u.winBtn(gtx, &u.maxBtn, 1, "max") }),
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions { return u.winBtn(gtx, &u.closeBtn, 2, "close") }),
 	)
 }
 
 // winBtn 标题栏窗口按钮：46x60（高度跟随标题栏），hover 高亮，关闭 hover 红底，线条图标。
-func (u *ui) winBtn(gtx layout.Context, btn *widget.Clickable, kind string) layout.Dimensions {
+// hover 以光标轮询结果为准（见 startHoverPoll），不用 btn.Hovered()，
+// 否则鼠标滑进拖动区/窗口外后高亮不恢复。
+func (u *ui) winBtn(gtx layout.Context, btn *widget.Clickable, idx int, kind string) layout.Dimensions {
 	sz := image.Pt(gtx.Dp(46), gtx.Dp(60))
 	gtx.Constraints.Min = sz
 	gtx.Constraints.Max = sz
 	return btn.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-		if btn.Hovered() {
+		u.winMu.Lock()
+		hovered := u.winHover == idx
+		u.winMu.Unlock()
+		if hovered {
 			bg := color.NRGBA{R: 0x3A, G: 0x40, B: 0x4B, A: 0xFF}
 			if kind == "close" {
 				bg = color.NRGBA{R: 0xE8, G: 0x11, B: 0x23, A: 0xFF}
+			}
+			if btn.Pressed() {
+				bg = color.NRGBA{R: 0x2B, G: 0x30, B: 0x39, A: 0xFF}
+				if kind == "close" {
+					bg = color.NRGBA{R: 0xC4, G: 0x2B, B: 0x1C, A: 0xFF}
+				}
 			}
 			paint.FillShape(gtx.Ops, bg, clip.Rect{Max: sz}.Op())
 		}
