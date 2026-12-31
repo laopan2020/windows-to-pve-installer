@@ -44,7 +44,7 @@ Windows 一键重装 Proxmox VE：双击 exe，填好选项，重启自动安装
 
 ```bash
 cd src
-GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-H windowsgui -s -w -X main.version=v1.1.2" -o ../pve-installer.exe .
+GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-H windowsgui -s -w -X main.version=v1.1.3" -o ../pve-installer.exe .
 ```
 
 不带 `-X main.version=...` 时界面版本显示 `dev`。推送 `v*` 标签后 GitHub Actions 自动测试、编译并发布 Release（附 exe 和 SHA256 校验文件）。
